@@ -25,6 +25,9 @@ class _HardwareHubScreenState extends ConsumerState<HardwareHubScreen> {
   void initState() {
     super.initState();
     final ble = ref.read(bleWearableServiceProvider);
+    if (ble.simulatorEnabled) {
+      ble.setSimulator(true);
+    }
     _wSub = ble.wristbandPackets.listen((pkt) {
       if (!mounted) return;
       setState(() {

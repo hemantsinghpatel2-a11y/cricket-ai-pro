@@ -30,4 +30,18 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Build a 7-day plan'), findsOneWidget);
   });
+
+  testWidgets('SafeStartupErrorApp displays readable error & stack trace', (tester) async {
+    await tester.pumpWidget(
+      const SafeStartupErrorApp(
+        error: 'SampleStartupException: test failure',
+        stackTrace: '#0 main (package:cricket_ai_pro/main.dart:12)',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('CricketAI Pro — Safe Mode'), findsOneWidget);
+    expect(find.text('Copy Error Log'), findsOneWidget);
+    expect(find.text('Retry Launch'), findsOneWidget);
+  });
 }

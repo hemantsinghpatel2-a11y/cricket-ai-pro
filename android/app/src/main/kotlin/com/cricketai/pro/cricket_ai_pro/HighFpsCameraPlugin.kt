@@ -62,29 +62,33 @@ class HighFpsCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     data class TimestampedFrame(val timestampMs: Long, val bytes: ByteArray)
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        context = binding.applicationContext
-        methodChannel = MethodChannel(binding.binaryMessenger, "com.cricketai.pro/high_fps_camera")
-        methodChannel.setMethodCallHandler(this)
+        try {
+            context = binding.applicationContext
+            methodChannel = MethodChannel(binding.binaryMessenger, "com.cricketai.pro/high_fps_camera")
+            methodChannel.setMethodCallHandler(this)
 
-        fpsEventChannel = EventChannel(binding.binaryMessenger, "com.cricketai.pro/high_fps_telemetry")
-        fpsEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                fpsEventSink = events
-            }
-            override fun onCancel(arguments: Any?) {
-                fpsEventSink = null
-            }
-        })
+            fpsEventChannel = EventChannel(binding.binaryMessenger, "com.cricketai.pro/high_fps_telemetry")
+            fpsEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    fpsEventSink = events
+                }
+                override fun onCancel(arguments: Any?) {
+                    fpsEventSink = null
+                }
+            })
 
-        frameEventChannel = EventChannel(binding.binaryMessenger, "com.cricketai.pro/camera_frames")
-        frameEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                frameEventSink = events
-            }
-            override fun onCancel(arguments: Any?) {
-                frameEventSink = null
-            }
-        })
+            frameEventChannel = EventChannel(binding.binaryMessenger, "com.cricketai.pro/camera_frames")
+            frameEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    frameEventSink = events
+                }
+                override fun onCancel(arguments: Any?) {
+                    frameEventSink = null
+                }
+            })
+        } catch (t: Throwable) {
+            android.util.Log.e("HighFpsCameraPlugin", "Safe init fallback", t)
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {

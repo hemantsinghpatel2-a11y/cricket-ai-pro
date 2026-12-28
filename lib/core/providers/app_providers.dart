@@ -57,7 +57,7 @@ final liveFramePipelineProvider = Provider<LiveFramePipeline>((ref) {
 });
 
 final bleWearableServiceProvider = Provider<BleWearableService>((ref) {
-  final service = BleWearableService()..setSimulator(true);
+  final service = BleWearableService();
   ref.onDispose(service.dispose);
   return service;
 });
@@ -83,21 +83,27 @@ class GeminiApiKeyNotifier extends Notifier<String?> {
 
   @override
   String? build() {
-    _hydrate();
+    Future.microtask(_hydrate);
     return _buildKey.isEmpty ? null : _buildKey;
   }
 
   Future<void> _hydrate() async {
-    final stored = await ref.read(secureKeyStoreProvider).readGeminiApiKey();
-    if (stored != null && stored.isNotEmpty) {
-      _loadedFromStorage = true;
-      state = stored;
+    try {
+      final stored = await ref.read(secureKeyStoreProvider).readGeminiApiKey();
+      if (stored != null && stored.isNotEmpty) {
+        _loadedFromStorage = true;
+        state = stored;
+      }
+    } catch (_) {
+      // Never crash on unavailable/corrupt Keystore.
     }
   }
 
   Future<void> saveKey(String newKey) async {
     final trimmed = newKey.trim();
-    await ref.read(secureKeyStoreProvider).saveGeminiApiKey(trimmed);
+    try {
+      await ref.read(secureKeyStoreProvider).saveGeminiApiKey(trimmed);
+    } catch (_) {}
     if (trimmed.isEmpty) {
       _loadedFromStorage = false;
       state = _buildKey.isEmpty ? null : _buildKey;
