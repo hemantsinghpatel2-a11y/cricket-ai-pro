@@ -32,8 +32,13 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        val isSplitPerAbi = project.findProperty("split-per-abi")
+            ?.toString()
+            ?.equals("true", ignoreCase = true) == true
+        if (!isSplitPerAbi) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
         }
     }
 
