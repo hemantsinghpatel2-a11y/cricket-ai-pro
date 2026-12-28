@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no" />
+  <title>CricketAI Pro — 360° 3D Bat Swing Replay</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0B0F14; color: #F0F6FC; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+    .hud { position: fixed; top: 10px; left: 10px; right: 10px; display: flex; justify-content: space-between; align-items: center; pointer-events: none; font-size: 11px; }
+    .badge { background: rgba(18,24,33,.82); border: 1px solid #263345; border-radius: 999px; padding: 4px 10px; color: #94A3B8; }
+    .legend { position: fixed; bottom: 10px; left: 10px; right: 10px; display: flex; gap: 10px; justify-content: center; font-size: 10px; pointer-events: none; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 4px; vertical-align: middle; }
+  </style>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+  <div class="hud">
+    <div class="badge">360° Offline 3D Swing Engine</div>
+    <div class="badge" id="phaseLabel">IMPACT</div>
+  </div>
+  <div class="legend">
+    <span><i class="dot" style="background:#3B82F6"></i>Backlift</span>
+    <span><i class="dot" style="background:#F97316"></i>Downswing</span>
+    <span><i class="dot" style="background:#00E676"></i>Impact</span>
+    <span><i class="dot" style="background:#A855F7"></i>Follow-through</span>
+  </div>
+  <script>
+    const canvas = document.getElementById('scene');
+    const ctx = canvas.getContext('2d');
+    const phaseLabel = document.getElementById('phaseLabel');
+    let yaw = 0.55, pitch = 0.35, zoom = 1.0, dragging = false, lastX = 0, lastY = 0;
+    let frameIdx = 0, autoPlay = true;
+
+    const phaseColors = {
+      backlift: '#3B82F6',
+      downswing: '#F97316',
+      impact: '#00E676',
+      follow_through: '#A855F7'
+    };
+
+    // Default trajectory (overridden dynamically by Flutter JS channel `window.loadSwingData`)
+    let swingPoints = [];
+    function initDefaultSwing() {
+      swingPoints = [];
+      for (let i = 0; i < 48; i++) {
+        const u = i / 47;
+        const phase = u < 0.30 ? 'backlift' : u < 0.58 ? 'downswing' : u < 0.64 ? 'impact' : 'follow_through';
+        const th = -1.2 + u * 3.1;
+        const hx = 0.15 * Math.sin(th * 0.7);
+        const hy = 0.95 - 0.18 * Math.cos(th);
+        const hz = 0.12 * u;
+        swingPoints.push({
+          handle: [hx, hy, hz],
+          tip: [hx - 0.35 * Math.cos(th), hy + 0.78 * Math.sin(th - 0.45), hz + 0.68 * Math.cos(th - 0.8)],
+          phase
+        });
+      }
+    }
+    initDefaultSwing();
+
+    window.loadSwingData = function(points) {
+      if (Array.isArray(points) && points.length > 2) {
+        swingPoints = points;
+        frameIdx = 0;
+      }
+    };
+    window.setSwingFrame = function(pct) {
+      autoPlay = false;
+      frameIdx = Math.max(0, Math.min(swingPoints.length - 1, Math.round(pct * (swingPoints.length - 1))));
+    };
+    window.setAutoPlay = function(flag) { autoPlay = !!flag; };
+
+    function resize() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = window.innerWidth * dpr;
+      canvas.height = window.innerHeight * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    canvas.addEventListener('pointerdown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+    window.addEventListener('pointerup', () => dragging = false);
+    window.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      yaw += (e.clientX - lastX) * 0.01;
+      pitch = Math.max(-1.0, Math.min(1.2, pitch + (e.clientY - lastY) * 0.01));
+      lastX = e.clientX; lastY = e.clientY;
+    });
+    canvas.addEventListener('wheel', e => {
+      zoom = Math.max(0.6, Math.min(2.2, zoom - e.deltaY * 0.001));
+    });
+
+    function project(p) {
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      let x = p[0], y = p[1] - 0.8, z = p[2];
+      const rx = x * cy - z * sy;
+      const rz = x * sy + z * cy;
+      const ry = y * cp - rz * sp;
+      const rz2 = y * sp + rz * cp + 3.2;
+      const s = (Math.min(window.innerWidth, window.innerHeight) * 0.65 * zoom) / Math.max(0.5, rz2);
+      return [window.innerWidth / 2 + rx * s, window.innerHeight / 2 - ry * s, rz2];
+    }
+
+    function drawGrid() {
+      ctx.strokeStyle = 'rgba(38,51,69,0.55)';
+      ctx.lineWidth = 1;
+      for (let i = -3; i <= 3; i++) {
+        const a = project([i * 0.4, 0, -1.2]);
+        const b = project([i * 0.4, 0, 1.2]);
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+        const c = project([-1.2, 0, i * 0.4]);
+        const d = project([1.2, 0, i * 0.4]);
+        ctx.beginPath(); ctx.moveTo(c[0], c[1]); ctx.lineTo(d[0], d[1]); ctx.stroke();
+      }
+      // 3 stumps behind batter
+      ctx.strokeStyle = '#E2E8F0';
+      ctx.lineWidth = 3;
+      [-0.11, 0, 0.11].forEach(sx => {
+        const b = project([sx, 0, -0.75]);
+        const t = project([sx, 0.71, -0.75]);
+        ctx.beginPath(); ctx.moveTo(b[0], b[1]); ctx.lineTo(t[0], t[1]); ctx.stroke();
+      });
+    }
+
+    let tick = 0;
+    function render() {
+      tick++;
+      if (autoPlay && tick % 3 === 0) frameIdx = (frameIdx + 1) % swingPoints.length;
+      if (!dragging) yaw += 0.0025;
+
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+      drawGrid();
+
+      // Draw bat-tip ribbon trail
+      for (let i = 1; i < swingPoints.length; i++) {
+        const prev = project(swingPoints[i - 1].tip);
+        const curr = project(swingPoints[i].tip);
+        const color = phaseColors[swingPoints[i].phase] || '#00E676';
+        ctx.strokeStyle = color;
+        ctx.lineWidth = swingPoints[i].phase === 'impact' ? 5.5 : 3.2;
+        ctx.globalAlpha = i <= frameIdx ? 0.95 : 0.25;
+        ctx.beginPath(); ctx.moveTo(prev[0], prev[1]); ctx.lineTo(curr[0], curr[1]); ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      // Active bat shaft
+      const active = swingPoints[frameIdx];
+      if (active) {
+        const h = project(active.handle);
+        const t = project(active.tip);
+        const activeColor = phaseColors[active.phase] || '#00E676';
+        phaseLabel.textContent = active.phase.replace('_', ' ').toUpperCase();
+        phaseLabel.style.color = activeColor;
+        ctx.strokeStyle = '#F8FAFC';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(h[0], h[1]); ctx.lineTo(t[0], t[1]); ctx.stroke();
+        ctx.fillStyle = activeColor;
+        ctx.beginPath(); ctx.arc(t[0], t[1], active.phase === 'impact' ? 9 : 6, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#00D4FF';
+        ctx.beginPath(); ctx.arc(h[0], h[1], 4, 0, Math.PI * 2); ctx.fill();
+      }
+      requestAnimationFrame(render);
+    }
+    render();
+  </script>
+</body>
+</html>
