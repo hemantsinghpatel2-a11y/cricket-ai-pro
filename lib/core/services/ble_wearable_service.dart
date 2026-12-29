@@ -89,9 +89,9 @@ class BleWearableService {
 
   bool batConnected = false;
   bool wristbandConnected = false;
-  bool simulatorEnabled = true;
-  int batBatteryPct = 86;
-  int wristbandBatteryPct = 92;
+  bool simulatorEnabled = false;
+  int batBatteryPct = 0;
+  int wristbandBatteryPct = 0;
 
   final _batStream = StreamController<BatSensorPacket>.broadcast();
   final _wristStream = StreamController<Wristband200HzPacket>.broadcast();

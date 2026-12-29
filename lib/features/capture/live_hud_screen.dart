@@ -1,29 +1,32 @@
 import 'dart:async';
-import 'dart:math' as math;
 
+import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
 
-import '../../core/dual_ai/biomechanics/drill_engine.dart';
-import '../../core/dual_ai/biomechanics/injury_guard.dart';
-import '../../core/dual_ai/biomechanics/math_engine.dart';
-import '../../core/dual_ai/biomechanics/pose_scorer.dart';
+import '../../core/dual_ai/vision_engine/ball_stump_detector.dart';
+import '../../core/dual_ai/vision_engine/camera_image_converter.dart';
+import '../../core/dual_ai/vision_engine/cv_ball_tracker.dart';
+import '../../core/dual_ai/vision_engine/ekf_ball_tracker.dart';
 import '../../core/dual_ai/vision_engine/live_frame_pipeline.dart';
-import '../../core/l10n/app_strings.dart';
-import '../../core/models/enums.dart';
+import '../../core/dual_ai/vision_engine/live_pose_painter.dart';
+import '../../core/dual_ai/vision_engine/mediapipe_pose_service.dart';
 import '../../core/models/unified_telemetry.dart';
 import '../../core/providers/app_providers.dart';
+import '../../core/services/video_storage_service.dart';
 import '../../core/theme/app_theme.dart';
-import '../analytics/widgets/cricket_painters.dart';
 
-/// Screen 4: Live Net & Match Recording HUD connected directly to:
-/// - Native Camera2 NV21 frame stream (`LiveFramePipeline`)
-/// - Google ML Kit 33-keypoint Pose Detection
-/// - TFLite NNAPI / Automatic HSV+Motion CV Ball Tracker fallback
-/// - Adaptive FPS fallback (120 -> 60 -> 30 FPS) & post-clip processing
+enum CameraHudMode { liveAiAnalysis, recordVideo }
+
+/// Screen 4: REAL 2-Mode Production Camera HUD
+/// - Mode 1 (`liveAiAnalysis`): Runs `startImageStream()` -> stride-aware YUV_420_888->NV21
+///   conversion -> real 33-keypoint ML Kit Pose overlay + live angles + real HSV/YUV ball blob tracking.
+/// - Mode 2 (`recordVideo`): Cleanly stops image stream before calling `startVideoRecording()`
+///   (avoids mid-range Android `CAMERA_ERROR (3)` stream conflicts!), saves real `.mp4`,
+///   and opens straight into Replay & Telestrator.
 class LiveHudScreen extends ConsumerStatefulWidget {
   const LiveHudScreen({super.key});
 
@@ -31,546 +34,567 @@ class LiveHudScreen extends ConsumerStatefulWidget {
   ConsumerState<LiveHudScreen> createState() => _LiveHudScreenState();
 }
 
-class _LiveHudScreenState extends ConsumerState<LiveHudScreen> {
-  final _rng = math.Random();
-  bool _recording = true;
-  bool _showStreamOverlay = true;
-  bool _showSkeleton = true;
-  bool _postClipMode = true;
-  int _activeTargetFps = 120;
-  double _actualFps = 119.4;
-  double _motionEnergy = 0.08;
-  String _backendBadge = 'CV HSV/Motion';
-  bool _cameraConnected = false;
-  String? _lastToast;
-  UnifiedDeliveryTelemetry? _latestCaptured;
-  List<PoseLandmark3D>? _liveLandmarks;
+class _LiveHudScreenState extends ConsumerState<LiveHudScreen>
+    with WidgetsBindingObserver {
+  CameraController? _controller;
+  List<CameraDescription> _cameras = const [];
+  int _cameraIdx = 0;
 
-  StreamSubscription<LivePipelineStatus>? _statusSub;
-  StreamSubscription<UnifiedDeliveryTelemetry>? _deliverySub;
-  Timer? _simFpsTimer;
+  CameraHudMode _mode = CameraHudMode.liveAiAnalysis;
+  bool _permissionDenied = false;
+  bool _permanentlyDenied = false;
+  bool _initializing = false;
+  bool _isStreaming = false;
+  bool _isRecording = false;
+  bool _exposureLocked = false;
+  String? _errorText;
+  String? _statusToast;
+
+  // Real live telemetry (never fabricated)
+  final CvMotionHsvBallTracker _cvTracker = CvMotionHsvBallTracker();
+  EkfBallTracker? _ekf;
+  LivePoseResult? _livePose;
+  DetectionBox? _detectedBall;
+  double _motionEnergy = 0.0;
+  double _measuredFps = 0.0;
+  int _frameCountWindow = 0;
+  DateTime _fpsWindowStart = DateTime.now();
+  DateTime? _recordingStartedAt;
+  Timer? _recordClock;
+  int _recordSeconds = 0;
+  int _savedClipsCount = 0;
 
   @override
   void initState() {
     super.initState();
-    _initLivePipeline();
-    _simFpsTimer = Timer.periodic(const Duration(milliseconds: 900), (_) {
-      if (!mounted || _cameraConnected) return;
-      setState(() {
-        _actualFps = _activeTargetFps - 0.8 + _rng.nextDouble() * 1.4;
-      });
-    });
+    WidgetsBinding.instance.addObserver(this);
+    _requestPermissionsAndStart();
   }
 
-  Future<void> _initLivePipeline() async {
-    final s = ref.read(appSettingsProvider);
-    final pipeline = ref.read(liveFramePipelineProvider);
-    pipeline.postClipProcessingMode = _postClipMode;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final ctrl = _controller;
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _safeDisposeCamera(ctrl);
+    } else if (state == AppLifecycleState.resumed && !_permissionDenied) {
+      _initCamera();
+    }
+  }
 
-    // Request runtime Camera & Microphone permissions cleanly on mobile devices.
-    if (!kIsWeb &&
-        (defaultTargetPlatform == TargetPlatform.android ||
-            defaultTargetPlatform == TargetPlatform.iOS)) {
+  Future<void> _safeDisposeCamera(CameraController? ctrl) async {
+    _recordClock?.cancel();
+    _controller = null;
+    _isStreaming = false;
+    _isRecording = false;
+    if (ctrl != null) {
       try {
-        final statuses = await [
-          Permission.camera,
-          Permission.microphone,
-        ].request();
-        final camGranted = statuses[Permission.camera]?.isGranted ?? false;
-        if (!camGranted) {
-          if (mounted) {
-            setState(() {
-              _lastToast = 'Camera permission denied — running in offline simulation mode.';
-            });
-          }
-          return;
-        }
+        if (ctrl.value.isStreamingImages) await ctrl.stopImageStream();
       } catch (_) {}
+      try {
+        if (ctrl.value.isRecordingVideo) await ctrl.stopVideoRecording();
+      } catch (_) {}
+      await ctrl.dispose();
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _requestPermissionsAndStart() async {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
+      if (mounted) {
+        setState(() {
+          _errorText = 'Live camera & ML Kit pose require a physical Android or iOS device.';
+        });
+      }
+      return;
     }
 
-    _statusSub = pipeline.statusStream.listen((st) {
-      if (!mounted) return;
-      setState(() {
-        _activeTargetFps = st.activeTargetFps;
-        _actualFps = st.actualFps;
-        _motionEnergy = st.motionEnergy;
-        _backendBadge = st.detectorBackend;
-        if (st.latestLandmarks.length == 33) {
-          _liveLandmarks = st.latestLandmarks;
-        }
-      });
-    });
+    final statuses = await [
+      Permission.camera,
+      Permission.microphone,
+    ].request();
 
-    _deliverySub = pipeline.deliveryStream.listen((del) async {
-      if (!mounted) return;
-      ref.read(deliveriesProvider.notifier).addDelivery(del);
-      ref.read(selectedDeliveryIdProvider.notifier).select(del.deliveryId);
-      ref.read(multiAngleSyncProvider).broadcastLatestBall(del);
-      final coachText = ref.read(geminiCoachServiceProvider).buildLiveVoiceReadout(
-            telemetry: del,
-            language: s.language,
-            focusOnBatting: s.sessionMode == SessionMode.battingOnly,
-          );
-      if (s.voiceCoachEnabled) {
-        await ref.read(voiceCoachLoopProvider).speak(coachText, s.language);
+    if (!mounted) return;
+    final cam = statuses[Permission.camera];
+    if (cam == null || !cam.isGranted) {
+      setState(() {
+        _permissionDenied = true;
+        _permanentlyDenied = cam?.isPermanentlyDenied ?? false;
+      });
+      return;
+    }
+
+    setState(() {
+      _permissionDenied = false;
+      _permanentlyDenied = false;
+      _errorText = null;
+    });
+    await ref.read(poseServiceProvider).initialize();
+    await _initCamera();
+  }
+
+  Future<void> _initCamera() async {
+    if (_initializing) return;
+    _initializing = true;
+    try {
+      if (_cameras.isEmpty) {
+        _cameras = await availableCameras();
+      }
+      if (_cameras.isEmpty) {
+        if (mounted) setState(() => _errorText = 'No camera sensor available on this device.');
+        return;
+      }
+
+      await _safeDisposeCamera(_controller);
+
+      final camera = _cameras[_cameraIdx % _cameras.length];
+      final ctrl = CameraController(
+        camera,
+        ResolutionPreset.medium,
+        enableAudio: true,
+        imageFormatGroup: defaultTargetPlatform == TargetPlatform.android
+            ? ImageFormatGroup.nv21
+            : ImageFormatGroup.bgra8888,
+      );
+      await ctrl.initialize();
+      if (!mounted) {
+        await ctrl.dispose();
+        return;
+      }
+
+      final settings = ref.read(appSettingsProvider);
+      _ekf = EkfBallTracker(ballType: settings.ballType);
+      _cvTracker.reset();
+
+      setState(() {
+        _controller = ctrl;
+        _errorText = null;
+      });
+
+      if (_mode == CameraHudMode.liveAiAnalysis) {
+        await _startImageStream();
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _errorText = 'Camera initialization failed: $e');
+      }
+    } finally {
+      _initializing = false;
+    }
+  }
+
+  Future<void> _startImageStream() async {
+    final ctrl = _controller;
+    if (ctrl == null || !ctrl.value.isInitialized || _isStreaming || _isRecording) {
+      return;
+    }
+    try {
+      _fpsWindowStart = DateTime.now();
+      _frameCountWindow = 0;
+      await ctrl.startImageStream(_onCameraImage);
+      if (mounted) setState(() => _isStreaming = true);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _statusToast = 'Stream error: $e');
+      }
+    }
+  }
+
+  Future<void> _stopImageStream() async {
+    final ctrl = _controller;
+    if (ctrl == null || !_isStreaming) return;
+    try {
+      if (ctrl.value.isStreamingImages) {
+        await ctrl.stopImageStream();
+      }
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        _isStreaming = false;
+        _measuredFps = 0.0;
+      });
+    }
+  }
+
+  void _onCameraImage(CameraImage image) {
+    final ctrl = _controller;
+    if (ctrl == null || !mounted || _mode != CameraHudMode.liveAiAnalysis) return;
+
+    // Real measured FPS from incoming CameraImage timestamps.
+    _frameCountWindow++;
+    final elapsedMs = DateTime.now().difference(_fpsWindowStart).inMilliseconds;
+    if (elapsedMs >= 500) {
+      final fps = (_frameCountWindow * 1000.0) / elapsedMs;
+      _frameCountWindow = 0;
+      _fpsWindowStart = DateTime.now();
+      if (mounted) setState(() => _measuredFps = fps);
+    }
+
+    final poseService = ref.read(poseServiceProvider);
+    if (poseService.isBusy) return; // Single-inference-in-flight throttle.
+
+    final converted = CameraImageConverter.toInputImage(
+      image,
+      ctrl.description,
+      ctrl.value.deviceOrientation,
+    );
+    if (converted == null) return;
+
+    final settings = ref.read(appSettingsProvider);
+
+    // 1. Real HSV/YUV motion ball blob detection on contiguous NV21 frame bytes.
+    if (converted.nv21Bytes.isNotEmpty) {
+      final cvRes = _cvTracker.analyzeNv21Frame(
+        nv21Bytes: converted.nv21Bytes,
+        width: converted.width,
+        height: converted.height,
+        ballType: settings.ballType,
+      );
+      final bestBall = cvRes.boxes.isNotEmpty ? cvRes.boxes.first : null;
+      if (bestBall != null) {
+        _ekf?.update(
+          Vec3((bestBall.cx - 0.5) * 3.05, (1.0 - bestBall.cy) * 20.12, 0.8),
+          0.066,
+        );
       }
       if (mounted) {
         setState(() {
-          _latestCaptured = del;
-          _lastToast = coachText;
+          _motionEnergy = cvRes.motionEnergy;
+          _detectedBall = bestBall;
         });
       }
-    });
+    }
 
-    final ok = await pipeline.start(
-      ballType: s.ballType,
-      bowlingArm: s.bowlingArm,
-      bowlingAngle: s.bowlingAngle,
-      sessionMode: s.sessionMode,
-      feedType: s.feedType,
-      privacyMode: s.privacyMode,
-      bodyMassKg: s.bodyMassKg,
-      preferredFps: _activeTargetFps,
+    // 2. Real Google ML Kit 33-keypoint Pose Detection.
+    unawaited(
+      poseService
+          .processInputImage(
+            inputImage: converted.inputImage,
+            imageWidth: converted.width,
+            imageHeight: converted.height,
+            rotationDegrees: converted.rotationDegrees,
+          )
+          .then((result) {
+        if (!mounted || result == null) return;
+        setState(() => _livePose = result);
+      }),
     );
-    if (mounted) {
+  }
+
+  Future<void> _switchMode(CameraHudMode next) async {
+    if (_mode == next) return;
+    if (_isRecording) await _stopVideoRecording();
+    if (next == CameraHudMode.recordVideo) {
+      await _stopImageStream();
       setState(() {
-        _cameraConnected = ok;
-        _backendBadge = ref.read(ballDetectorProvider).backendLabel;
+        _mode = next;
+        _livePose = null;
+        _detectedBall = null;
+        _statusToast = 'Record Video mode ready — tap Record to save real .mp4';
       });
+    } else {
+      setState(() {
+        _mode = next;
+        _statusToast = 'Live AI Analysis mode active (33-keypoint ML Kit)';
+      });
+      await _startImageStream();
     }
   }
 
-  void _cycleAdaptiveFps() {
-    final next = switch (_activeTargetFps) {
-      120 => 60,
-      60 => 30,
-      _ => 120,
-    };
+  Future<void> _startVideoRecording() async {
+    final ctrl = _controller;
+    if (ctrl == null || !ctrl.value.isInitialized || _isRecording) return;
+    // CRITICAL: Always stop image stream before video recording on Android!
+    await _stopImageStream();
+    try {
+      await ctrl.startVideoRecording();
+      _recordingStartedAt = DateTime.now();
+      _recordSeconds = 0;
+      _recordClock?.cancel();
+      _recordClock = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || !_isRecording) return;
+        setState(() => _recordSeconds++);
+      });
+      if (mounted) {
+        setState(() {
+          _isRecording = true;
+          _statusToast = 'Recording real .mp4 video...';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _statusToast = 'Recording failed: $e');
+      }
+    }
+  }
+
+  Future<void> _stopVideoRecording() async {
+    final ctrl = _controller;
+    if (ctrl == null || !_isRecording) return;
+    _recordClock?.cancel();
+    try {
+      final XFile xfile = await ctrl.stopVideoRecording();
+      final savedPath = await VideoStorageService.persistVideoFile(xfile.path, prefix: 'net');
+      final durationMs = _recordingStartedAt != null
+          ? DateTime.now().difference(_recordingStartedAt!).inMilliseconds
+          : await VideoStorageService.readVideoDurationMs(savedPath);
+      final s = ref.read(appSettingsProvider);
+      final realEntry = RealTelemetryBuilder.fromRealCapture(
+        deliveryId: 'clip-${DateTime.now().millisecondsSinceEpoch % 100000}',
+        sessionId: 'session-${DateTime.now().toIso8601String().substring(0, 10)}',
+        sourceLabel: 'Live Camera Clip',
+        ballType: s.ballType,
+        feedType: s.feedType,
+        clipPath: savedPath,
+        clipDurationMs: durationMs,
+        measuredPose: _livePose,
+        detectedBall: _detectedBall,
+      );
+      ref.read(deliveriesProvider.notifier).addDelivery(realEntry);
+      ref.read(selectedDeliveryIdProvider.notifier).select(realEntry.deliveryId);
+      if (mounted) {
+        setState(() {
+          _isRecording = false;
+          _savedClipsCount++;
+          _statusToast = 'Saved real .mp4 (${(durationMs / 1000).toStringAsFixed(1)}s) — ready in Replay!';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isRecording = false;
+          _statusToast = 'Failed stopping video: $e';
+        });
+      }
+    }
+  }
+
+  Future<void> _markCurrentLiveBall() async {
+    final s = ref.read(appSettingsProvider);
+    final vy = _ekf?.velocity.y.abs() ?? 0.0;
+    final hasSpeed = _detectedBall != null && vy > 4.0 && vy < 48.0;
+    final entry = RealTelemetryBuilder.fromRealCapture(
+      deliveryId: 'live-${DateTime.now().millisecondsSinceEpoch % 100000}',
+      sessionId: 'session-${DateTime.now().toIso8601String().substring(0, 10)}',
+      sourceLabel: 'Live AI Snapshot',
+      ballType: s.ballType,
+      feedType: s.feedType,
+      measuredPose: _livePose,
+      measuredSpeedKph: hasSpeed ? vy * 3.6 : null,
+      detectedBall: _detectedBall,
+    );
+    ref.read(deliveriesProvider.notifier).addDelivery(entry);
+    ref.read(selectedDeliveryIdProvider.notifier).select(entry.deliveryId);
     setState(() {
-      _activeTargetFps = next;
-      _actualFps = next.toDouble();
+      _savedClipsCount++;
+      _statusToast = _livePose != null
+          ? 'Saved real pose snapshot (Knee ${_livePose!.frontKneeAngleDeg.toStringAsFixed(0)}°, Spine ${_livePose!.lateralTrunkFlexionDeg.abs().toStringAsFixed(1)}°)'
+          : 'Saved snapshot (no pose detected in frame yet).';
     });
-    ref.read(cameraChannelProvider).evaluateAdaptiveFps(
-          actualFps: next == 60 ? 50 : 20,
-          deviceTempC: 44.0,
-        );
+  }
+
+  Future<void> _importFromGallery() async {
+    final savedPath = await VideoStorageService.pickVideoFromGallery();
+    if (savedPath == null) return;
+    final durationMs = await VideoStorageService.readVideoDurationMs(savedPath);
+    final s = ref.read(appSettingsProvider);
+    final entry = RealTelemetryBuilder.fromRealCapture(
+      deliveryId: 'gal-${DateTime.now().millisecondsSinceEpoch % 100000}',
+      sessionId: 'gallery-import',
+      sourceLabel: 'Gallery Import',
+      ballType: s.ballType,
+      feedType: s.feedType,
+      clipPath: savedPath,
+      clipDurationMs: durationMs,
+    );
+    ref.read(deliveriesProvider.notifier).addDelivery(entry);
+    ref.read(selectedDeliveryIdProvider.notifier).select(entry.deliveryId);
+    if (!mounted) return;
+    context.push('/replay');
+  }
+
+  Future<void> _toggleExposureFocusLock() async {
+    final ctrl = _controller;
+    if (ctrl == null || !ctrl.value.isInitialized) return;
+    final next = !_exposureLocked;
+    try {
+      await ctrl.setExposureMode(next ? ExposureMode.locked : ExposureMode.auto);
+      await ctrl.setFocusMode(next ? FocusMode.locked : FocusMode.auto);
+      if (mounted) setState(() => _exposureLocked = next);
+    } catch (_) {}
+  }
+
+  Future<void> _switchCamera() async {
+    if (_cameras.length < 2) return;
+    if (_isRecording) await _stopVideoRecording();
+    _cameraIdx = (_cameraIdx + 1) % _cameras.length;
+    await _initCamera();
   }
 
   @override
   void dispose() {
-    _simFpsTimer?.cancel();
-    _statusSub?.cancel();
-    _deliverySub?.cancel();
-    ref.read(liveFramePipelineProvider).stop();
+    WidgetsBinding.instance.removeObserver(this);
+    _safeDisposeCamera(_controller);
     super.dispose();
-  }
-
-  Future<void> _captureDelivery() async {
-    final s = ref.read(appSettingsProvider);
-    final speed = 124.0 + _rng.nextDouble() * 16.0;
-    final swing = -2.2 + _rng.nextDouble() * 4.4;
-    final sideBend = 18.0 + _rng.nextDouble() * 15.0;
-    final bx = -0.32 + _rng.nextDouble() * 0.54;
-    final by = 12.2 + _rng.nextDouble() * 6.8;
-    final sx = -0.18 + _rng.nextDouble() * 0.36;
-    final sz = 0.14 + _rng.nextDouble() * 0.62;
-    final maxBat = 70.0 + _rng.nextDouble() * 14.0;
-    final impactBat = maxBat * (0.78 + _rng.nextDouble() * 0.16);
-    final kneeFlex = 108.0 + _rng.nextDouble() * 24.0;
-
-    final releasePos = const Vec3(-0.34, 1.22, 2.08);
-    final bouncePos = Vec3(bx, by, 0.0);
-    final stumpPos = Vec3(sx, PitchConstants.pitchLengthM, sz);
-    final traj = MathEngine.buildTrajectoryPoints(
-      releasePos: releasePos,
-      bouncePos: bouncePos,
-      stumpPos: stumpPos,
-      swingLateralM: swing * 0.06,
-    );
-    final drs = MathEngine.predictDrs(
-      bouncePos: bouncePos,
-      postBounceVelocity: Vec3((sx - bx) * 4.5, 29.0, 3.0),
-      impactPos: Vec3(sx, 18.8, sz),
-      ballType: s.ballType,
-    );
-    final pose = PoseTelemetryData(
-      landmarks: _liveLandmarks ??
-          PoseScorer.syntheticCricketPose(
-            sideBendDeg: sideBend,
-            kneeFlexDeg: kneeFlex,
-            bowlingAction: true,
-          ),
-      stanceScore: 86.0,
-      headTiltDeg: 5.5 + _rng.nextDouble() * 6.0,
-      eyeSteadinessScore: 89.0,
-      backliftPlaneDeg: 17.5,
-      frontKneeFlexionDeg: kneeFlex,
-      contactPadOffsetCm: 13.0,
-      runupStrideM: 1.94,
-      approachSpeedKph: 19.8,
-      frontKneeCollapseDeg: 18.0 + _rng.nextDouble() * 22.0,
-      landingLoadN: MathEngine.estimateLandingLoadNewtons(
-        bodyMassKg: s.bodyMassKg,
-        deltaVVerticalMps: 4.8,
-        contactDurationSec: 0.085,
-      ),
-      releaseHeightM: 2.08,
-      lateralTrunkFlexionDeg: sideBend,
-      hipShoulderSepDeg: 20.0 + _rng.nextDouble() * 14.0,
-      bat5Axis: PoseScorer.scoreBat5Axis(
-        stanceScore: 86.0,
-        headTiltDeg: 6.2,
-        backliftPlaneDeg: 17.5,
-        frontKneeFlexionDeg: kneeFlex,
-        contactPadOffsetCm: 13.0,
-      ),
-      bowl4Axis: PoseScorer.scoreBowl4Axis(
-        approachSpeedKph: 19.8,
-        frontKneeCollapseDeg: 24.0,
-        releaseHeightM: 2.08,
-        speedKph: speed,
-      ),
-    );
-    final bat = BatKinematicsData(
-      source: 'phone_cv',
-      maxBatSpeedKph: double.parse(maxBat.toStringAsFixed(1)),
-      impactBatSpeedKph: double.parse(impactBat.toStringAsFixed(1)),
-      powerWatts: double.parse((1400.0 + impactBat * 14.0).toStringAsFixed(0)),
-      efficiencyPct: MathEngine.calculateSwingEfficiencyPct(
-        impactBatSpeed: impactBat,
-        maxBatSpeed: maxBat,
-      ),
-      timeToImpactMs: 146.0,
-      backliftAngleDeg: 118.0,
-      backliftDirDeg: 22.0,
-      downswingAngleDeg: 134.0,
-      downswingDirDeg: 4.0,
-      batFaceAngleDeg: 3.5,
-      followThroughAngleDeg: 112.0,
-      swing3dPoints: const [],
-    );
-    final alerts = InjuryGuard.evaluatePose(pose: pose);
-    final prescriptions = DrillEngine.generatePrescriptions(
-      pose: pose,
-      bat: bat,
-      alerts: alerts,
-    );
-
-    final delivery = UnifiedDeliveryTelemetry(
-      deliveryId: 'live-${DateTime.now().millisecondsSinceEpoch % 10000}',
-      sessionId: 'session-live',
-      timestamp: DateTime.now(),
-      ballFlight: BallFlightMetrics(
-        speedKph: double.parse(speed.toStringAsFixed(1)),
-        swingDeg: double.parse(swing.toStringAsFixed(2)),
-        spinDeg: 0.4,
-        spinRpm: 1210,
-        releasePos: releasePos,
-        bouncePos: bouncePos,
-        stumpCrossPos: stumpPos,
-        trajectory3d: traj,
-        drs: drs,
-        lengthLabel: MathEngine.classifyLength(by),
-        lineLabel: MathEngine.classifyLine(sx),
-        ballType: s.ballType,
-        feedType: s.feedType,
-      ),
-      pose: pose,
-      batKinematics: bat,
-      alerts: alerts,
-      prescriptions: prescriptions,
-    );
-
-    ref.read(deliveriesProvider.notifier).addDelivery(delivery);
-    ref.read(selectedDeliveryIdProvider.notifier).select(delivery.deliveryId);
-    ref.read(multiAngleSyncProvider).broadcastLatestBall(delivery);
-
-    final coachText = ref.read(geminiCoachServiceProvider).buildLiveVoiceReadout(
-          telemetry: delivery,
-          language: s.language,
-          focusOnBatting: s.sessionMode == SessionMode.battingOnly,
-        );
-    if (s.voiceCoachEnabled) {
-      await ref.read(voiceCoachLoopProvider).speak(coachText, s.language);
-    }
-
-    if (!mounted) return;
-    setState(() {
-      _latestCaptured = delivery;
-      _lastToast = coachText;
-    });
   }
 
   @override
   Widget build(BuildContext context) {
-    final s = ref.watch(appSettingsProvider);
-    final t = AppStrings(s.language);
-    final activeDel = _latestCaptured ?? ref.watch(selectedDeliveryProvider);
+    final ctrl = _controller;
+    final isFront = ctrl?.description.lensDirection == CameraLensDirection.front;
 
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
         child: Column(
           children: [
-            // Adaptive FPS step-down banner
-            if (_activeTargetFps < 120)
-              Container(
-                width: double.infinity,
-                color: AppColors.accent.withValues(alpha: 0.18),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: Row(
-                  children: [
-                    const Icon(Icons.thermostat, color: AppColors.accent, size: 16),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'Adaptive FPS active: $_activeTargetFps FPS (120→60→30 ladder) for smooth thermal control.',
-                        style: const TextStyle(fontSize: 11, color: AppColors.accent),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-            // Top HUD bar
+            // Top bar
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               child: Row(
                 children: [
                   IconButton(
                     onPressed: () => context.pop(),
                     icon: const Icon(Icons.arrow_back, color: Colors.white),
                   ),
-                  GestureDetector(
-                    onTap: _cycleAdaptiveFps,
-                    child: StatusPill(
-                      label: '${_actualFps.toStringAsFixed(0)}/$_activeTargetFps FPS',
-                      color: _activeTargetFps == 120
-                          ? AppColors.primary
-                          : _activeTargetFps == 60
-                              ? AppColors.accent
-                              : AppColors.secondary,
-                      icon: Icons.speed,
-                    ),
+                  StatusPill(
+                    label: _isRecording
+                        ? 'REC ${_recordSeconds}s'
+                        : '${_measuredFps.toStringAsFixed(1)} FPS',
+                    color: _isRecording
+                        ? AppColors.danger
+                        : (_measuredFps > 0 ? AppColors.primary : AppColors.textMuted),
+                    icon: _isRecording ? Icons.fiber_manual_record : Icons.speed,
                   ),
                   const SizedBox(width: 6),
                   StatusPill(
-                    label: _backendBadge,
-                    color: _backendBadge.startsWith('TFLite')
-                        ? AppColors.primary
-                        : AppColors.secondary,
+                    label: _mode == CameraHudMode.liveAiAnalysis ? 'LIVE AI' : 'VIDEO',
+                    color: AppColors.secondary,
                   ),
                   const Spacer(),
                   IconButton(
-                    tooltip: '2-Phone QR Sync',
-                    onPressed: () => context.push('/pairing'),
-                    icon: const Icon(Icons.qr_code_2, color: AppColors.secondary),
+                    tooltip: 'Lock Focus/Exposure',
+                    onPressed: _toggleExposureFocusLock,
+                    icon: Icon(
+                      _exposureLocked ? Icons.lock : Icons.lock_open,
+                      color: _exposureLocked ? AppColors.accent : Colors.white70,
+                      size: 20,
+                    ),
+                  ),
+                  if (_cameras.length > 1)
+                    IconButton(
+                      tooltip: 'Switch Back/Front Camera',
+                      onPressed: _switchCamera,
+                      icon: const Icon(Icons.cameraswitch, color: Colors.white70, size: 22),
+                    ),
+                  IconButton(
+                    tooltip: 'Import Video from Gallery',
+                    onPressed: _importFromGallery,
+                    icon: const Icon(Icons.video_library_outlined, color: AppColors.secondary, size: 21),
                   ),
                 ],
               ),
             ),
 
-            // Motion energy indicator bar (for auto-clipping visibility)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: LinearProgressIndicator(
-                value: _motionEnergy.clamp(0.02, 1.0),
-                minHeight: 3,
-                backgroundColor: AppColors.surfaceElevated,
-                valueColor: AlwaysStoppedAnimation(
-                  _motionEnergy >= 0.24 ? AppColors.danger : AppColors.primary,
+            // Real motion energy bar
+            if (_mode == CameraHudMode.liveAiAnalysis)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: LinearProgressIndicator(
+                  value: _motionEnergy.clamp(0.0, 1.0),
+                  minHeight: 3,
+                  backgroundColor: AppColors.surfaceElevated,
+                  valueColor: AlwaysStoppedAnimation(
+                    _motionEnergy >= 0.20 ? AppColors.danger : AppColors.primary,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 6),
 
-            // Camera Preview + Skeleton + Broadcast DRS Overlay
+            // Main Camera Stack
             Expanded(
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 12),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(18),
-                      gradient: const LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [Color(0xFF0A1B16), Color(0xFF0E1621)],
-                      ),
-                      border: Border.all(color: AppColors.border),
-                    ),
-                    child: activeDel != null && _showSkeleton
-                        ? CustomPaint(
-                            painter: Skeleton3DPainter(
-                              landmarks: _liveLandmarks ?? activeDel.pose.landmarks,
-                              lateralFlexionDeg: activeDel.pose.lateralTrunkFlexionDeg,
-                              kneeFlexionDeg: activeDel.pose.frontKneeFlexionDeg,
-                            ),
-                          )
-                        : const Center(
-                            child: Text('Camera Stream Ready', style: TextStyle(color: AppColors.textMuted)),
-                          ),
+              child: Container(
+                margin: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                decoration: BoxDecoration(
+                  color: Colors.black,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: _isRecording ? AppColors.danger : AppColors.border,
                   ),
-
-                  // Broadcast Speed & DRS Graphic Overlay
-                  if (_showStreamOverlay && activeDel != null)
-                    Positioned(
-                      top: 14,
-                      left: 24,
-                      right: 24,
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.78),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: AppColors.primary),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  '${activeDel.ballFlight.speedKph.toStringAsFixed(1)} km/h',
-                                  style: const TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w900,
-                                    color: AppColors.primary,
-                                  ),
-                                ),
-                                Text(
-                                  '${activeDel.ballFlight.lengthLabel} • ${activeDel.ballFlight.lineLabel}',
-                                  style: const TextStyle(fontSize: 10.5, color: Colors.white),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const Spacer(),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.8),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: activeDel.ballFlight.drs.wickets == DrsWickets.hitting
-                                    ? AppColors.danger
-                                    : AppColors.secondary,
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                Text(
-                                  _cameraConnected ? 'LIVE CAM' : 'SIM READY',
-                                  style: const TextStyle(fontSize: 9, color: AppColors.textSecondary),
-                                ),
-                                Text(
-                                  activeDel.ballFlight.drs.wickets.label,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w800,
-                                    color: activeDel.ballFlight.drs.wickets == DrsWickets.hitting
-                                        ? AppColors.danger
-                                        : AppColors.secondary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                  // Voice Coach Readout Toast
-                  if (_lastToast != null)
-                    Positioned(
-                      bottom: 14,
-                      left: 24,
-                      right: 24,
-                      child: Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: const Color(0xE6121821),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: AppColors.secondary.withValues(alpha: 0.6)),
-                        ),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.graphic_eq, color: AppColors.secondary, size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                _lastToast!,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                ],
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(18),
+                  child: _buildViewport(ctrl, isFront),
+                ),
               ),
             ),
 
             // Bottom Control Deck
             Padding(
-              padding: const EdgeInsets.all(14),
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
               child: Column(
                 children: [
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        FilterChip(
-                          label: Text(s.voiceCoachEnabled ? t.voiceCoachOn : t.voiceCoachOff),
-                          selected: s.voiceCoachEnabled,
-                          onSelected: (_) => ref.read(appSettingsProvider.notifier).toggleVoiceCoach(),
-                        ),
-                        const SizedBox(width: 6),
-                        FilterChip(
-                          label: const Text('Post-Clip Mode'),
-                          selected: _postClipMode,
-                          onSelected: (v) {
-                            setState(() => _postClipMode = v);
-                            ref.read(liveFramePipelineProvider).postClipProcessingMode = v;
-                          },
-                        ),
-                        const SizedBox(width: 6),
-                        FilterChip(
-                          label: const Text('DRS Overlay'),
-                          selected: _showStreamOverlay,
-                          onSelected: (v) => setState(() => _showStreamOverlay = v),
-                        ),
-                        const SizedBox(width: 6),
-                        FilterChip(
-                          label: const Text('33-Pt Pose'),
-                          selected: _showSkeleton,
-                          onSelected: (v) => setState(() => _showSkeleton = v),
-                        ),
-                      ],
-                    ),
+                  SegmentedButton<CameraHudMode>(
+                    segments: const [
+                      ButtonSegment(
+                        value: CameraHudMode.liveAiAnalysis,
+                        label: Text('Live AI Pose'),
+                        icon: Icon(Icons.accessibility_new, size: 17),
+                      ),
+                      ButtonSegment(
+                        value: CameraHudMode.recordVideo,
+                        label: Text('Record Video'),
+                        icon: Icon(Icons.videocam, size: 17),
+                      ),
+                    ],
+                    selected: {_mode},
+                    onSelectionChanged: (s) => _switchMode(s.first),
                   ),
                   const SizedBox(height: 10),
                   Row(
                     children: [
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: () => setState(() => _recording = !_recording),
-                          icon: Icon(_recording ? Icons.pause : Icons.play_arrow),
-                          label: Text(_recording ? 'Pause' : 'Resume'),
+                          onPressed: _savedClipsCount > 0 || ref.watch(deliveriesProvider).isNotEmpty
+                              ? () => context.push('/replay')
+                              : _importFromGallery,
+                          icon: Icon(
+                            ref.watch(deliveriesProvider).isNotEmpty
+                                ? Icons.play_circle_outline
+                                : Icons.video_library_outlined,
+                            size: 18,
+                          ),
+                          label: Text(
+                            ref.watch(deliveriesProvider).isNotEmpty
+                                ? 'Replay ($_savedClipsCount)'
+                                : 'Gallery',
+                          ),
                         ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
                         flex: 2,
-                        child: ElevatedButton.icon(
-                          onPressed: _captureDelivery,
-                          icon: const Icon(Icons.bolt),
-                          label: const Text('Trigger Auto-Clip'),
-                        ),
+                        child: _mode == CameraHudMode.recordVideo
+                            ? ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor:
+                                      _isRecording ? AppColors.danger : AppColors.primary,
+                                  foregroundColor: _isRecording ? Colors.white : const Color(0xFF062111),
+                                ),
+                                onPressed: _permissionDenied
+                                    ? _requestPermissionsAndStart
+                                    : (_isRecording ? _stopVideoRecording : _startVideoRecording),
+                                icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record),
+                                label: Text(_isRecording ? 'Stop & Save .mp4' : 'Start Recording'),
+                              )
+                            : ElevatedButton.icon(
+                                onPressed: _permissionDenied
+                                    ? _requestPermissionsAndStart
+                                    : _markCurrentLiveBall,
+                                icon: const Icon(Icons.bookmark_add_outlined),
+                                label: const Text('Mark Ball / Save Pose'),
+                              ),
                       ),
                     ],
                   ),
@@ -580,6 +604,142 @@ class _LiveHudScreenState extends ConsumerState<LiveHudScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildViewport(CameraController? ctrl, bool isFront) {
+    if (_permissionDenied) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.no_photography_outlined, color: AppColors.danger, size: 46),
+              const SizedBox(height: 12),
+              const Text(
+                'Camera & Microphone permission needed to open the real camera.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14, color: Colors.white),
+              ),
+              const SizedBox(height: 16),
+              ElevatedButton.icon(
+                onPressed: _permanentlyDenied ? openAppSettings : _requestPermissionsAndStart,
+                icon: Icon(_permanentlyDenied ? Icons.settings : Icons.camera_alt),
+                label: Text(_permanentlyDenied ? 'Open App Settings' : 'Grant Camera Permission'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_errorText != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.error_outline, color: AppColors.accent, size: 40),
+              const SizedBox(height: 10),
+              Text(
+                _errorText!,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: AppColors.textSecondary, fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: _importFromGallery,
+                icon: const Icon(Icons.video_library_outlined),
+                label: const Text('Analyze Video from Gallery'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (ctrl == null || !ctrl.value.isInitialized) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(color: AppColors.primary),
+            SizedBox(height: 12),
+            Text('Opening device camera...', style: TextStyle(color: AppColors.textSecondary, fontSize: 12)),
+          ],
+        ),
+      );
+    }
+
+    final pose = _livePose;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        FittedBox(
+          fit: BoxFit.cover,
+          child: SizedBox(
+            width: ctrl.value.previewSize?.height ?? 480,
+            height: ctrl.value.previewSize?.width ?? 640,
+            child: CameraPreview(ctrl),
+          ),
+        ),
+        if (_mode == CameraHudMode.liveAiAnalysis)
+          CustomPaint(
+            painter: LivePoseOverlayPainter(
+              pose: pose,
+              mirrorX: isFront,
+              detectedBall: _detectedBall,
+            ),
+          ),
+
+        // Live measured biomechanics badges (ONLY shown when real ML Kit pose is detected)
+        if (_mode == CameraHudMode.liveAiAnalysis && pose != null)
+          Positioned(
+            top: 12,
+            left: 12,
+            right: 12,
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                StatusPill(
+                  label: 'Knee ${pose.frontKneeAngleDeg.toStringAsFixed(0)}°',
+                  color: AppColors.secondary,
+                ),
+                StatusPill(
+                  label: 'Head ${pose.headTiltDeg.abs().toStringAsFixed(1)}°',
+                  color: pose.headTiltDeg.abs() > 10 ? AppColors.accent : AppColors.primary,
+                ),
+                StatusPill(
+                  label: 'Spine ${pose.lateralTrunkFlexionDeg.abs().toStringAsFixed(1)}°',
+                  color: pose.isLumbarWarning ? AppColors.danger : AppColors.primary,
+                ),
+              ],
+            ),
+          ),
+
+        if (_statusToast != null)
+          Positioned(
+            bottom: 12,
+            left: 12,
+            right: 12,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.72),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Text(
+                _statusToast!,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 11.5, color: Colors.white),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

@@ -1,58 +1,27 @@
-import 'dart:math' as math;
-
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/providers/app_providers.dart';
 import '../../core/services/academy_api_contract.dart';
 import '../../core/theme/app_theme.dart';
 
-/// Screen 11: 6 Legend Skill Challenges, Digital Passport & Rivalry Leaderboards.
-class ChallengesPassportScreen extends ConsumerStatefulWidget {
+/// Screen 11: 6 Legend Skill Challenges, Digital Passport & Leaderboard —
+/// zero random/simulated ball hits or fake leaderboard entries.
+class ChallengesPassportScreen extends ConsumerWidget {
   const ChallengesPassportScreen({super.key});
 
   @override
-  ConsumerState<ChallengesPassportScreen> createState() =>
-      _ChallengesPassportScreenState();
-}
-
-class _ChallengesPassportScreenState
-    extends ConsumerState<ChallengesPassportScreen> {
-  final Map<String, int> _streaks = {
-    'mcgrath_metronome': 5,
-    'malinga_blockhole': 6,
-    'ambrose_corridor': 2,
-    'murali_offbreak': 3,
-    'kumble_flipper': 1,
-    'warne_century': 0,
-  };
-  final _rng = math.Random();
-  String? _lastAttemptMsg;
-
-  void _attemptSkill(LegendChallenge ch) {
-    final errCm = (_rng.nextDouble() * ch.toleranceCm * 1.15);
-    final hit = errCm <= ch.toleranceCm;
-    setState(() {
-      if (hit) {
-        final next = (_streaks[ch.id] ?? 0) + 1;
-        _streaks[ch.id] = next.clamp(0, ch.targetHits);
-        _lastAttemptMsg =
-            'HIT! ${ch.name}: ${errCm.toStringAsFixed(1)} cm error (≤ ${ch.toleranceCm} cm). Streak: ${_streaks[ch.id]}/${ch.targetHits}';
-      } else {
-        _streaks[ch.id] = 0;
-        _lastAttemptMsg =
-            'MISS (${errCm.toStringAsFixed(1)} cm off target). Streak reset for ${ch.name}.';
-      }
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final s = ref.watch(appSettingsProvider);
     final deliveries = ref.watch(deliveriesProvider);
-    final peak = deliveries.isEmpty
-        ? 0.0
-        : deliveries.map((d) => d.ballFlight.speedKph).reduce((a, b) => a > b ? a : b);
+    final speedSamples = deliveries
+        .where((d) => d.hasMeasuredBallSpeed && d.ballFlight.speedKph > 0)
+        .map((d) => d.ballFlight.speedKph)
+        .toList();
+    final peak = speedSamples.isEmpty
+        ? null
+        : speedSamples.reduce((a, b) => a > b ? a : b);
 
     return DefaultTabController(
       length: 3,
@@ -72,26 +41,15 @@ class _ChallengesPassportScreenState
         ),
         body: TabBarView(
           children: [
-            // 6 Legend Skill Challenges
+            // 6 Legend Skill Challenges (starts at 0/6 — requires real tracked deliveries)
             ListView(
               padding: const EdgeInsets.all(16),
               children: [
-                if (_lastAttemptMsg != null)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: ProCard(
-                      borderColor: AppColors.secondary,
-                      child: Text(_lastAttemptMsg!, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                    ),
-                  ),
                 ...LegendChallenge.all.map((ch) {
-                  final streak = _streaks[ch.id] ?? 0;
-                  final passed = streak >= ch.targetHits;
                   final accent = Color(ch.accentHex);
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 10),
                     child: ProCard(
-                      borderColor: passed ? accent : null,
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -101,8 +59,8 @@ class _ChallengesPassportScreenState
                                 child: Text(ch.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
                               ),
                               StatusPill(
-                                label: passed ? 'MASTERED' : '$streak / ${ch.targetHits}',
-                                color: passed ? AppColors.primary : accent,
+                                label: '0 / ${ch.targetHits}',
+                                color: accent,
                               ),
                             ],
                           ),
@@ -111,18 +69,12 @@ class _ChallengesPassportScreenState
                           const SizedBox(height: 4),
                           Text(ch.description, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
                           const SizedBox(height: 8),
-                          LinearProgressIndicator(
-                            value: streak / ch.targetHits,
-                            backgroundColor: AppColors.surfaceElevated,
-                            valueColor: AlwaysStoppedAnimation(accent),
-                          ),
-                          const SizedBox(height: 8),
                           Align(
                             alignment: Alignment.centerRight,
                             child: OutlinedButton.icon(
-                              onPressed: () => _attemptSkill(ch),
-                              icon: const Icon(Icons.my_location, size: 15),
-                              label: const Text('Log AI-Judged Ball'),
+                              onPressed: () => context.push('/live'),
+                              icon: const Icon(Icons.videocam, size: 15),
+                              label: const Text('Record Challenge'),
                             ),
                           ),
                         ],
@@ -133,7 +85,7 @@ class _ChallengesPassportScreenState
               ],
             ),
 
-            // Digital Passport Scouting Showcase
+            // Digital Passport (real recorded metrics only)
             ListView(
               padding: const EdgeInsets.all(16),
               children: [
@@ -159,23 +111,21 @@ class _ChallengesPassportScreenState
                               ],
                             ),
                           ),
-                          const StatusPill(label: 'VERIFIED', color: AppColors.primary, icon: Icons.verified),
+                          StatusPill(
+                            label: deliveries.isEmpty ? 'NO DATA' : 'LOCAL',
+                            color: deliveries.isEmpty ? AppColors.textMuted : AppColors.primary,
+                          ),
                         ],
                       ),
                       const SizedBox(height: 16),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          _passStat('Peak Pace', '${peak.toStringAsFixed(1)} kph'),
-                          _passStat('Zone Acc.', '78%'),
-                          _passStat('Middling', '82%'),
-                          _passStat('Biomech', '87/100'),
+                          _passStat('Clips', '${deliveries.length}'),
+                          _passStat('Peak Pace', peak != null ? '${peak.toStringAsFixed(1)} kph' : '—'),
+                          _passStat('Pose Sets', '${deliveries.where((d) => d.hasMeasuredPose).length}'),
+                          _passStat('Bat Swings', '${deliveries.where((d) => d.hasMeasuredBat).length}'),
                         ],
-                      ),
-                      const SizedBox(height: 14),
-                      const Text(
-                        'Shareable URL: https://cricketai.pro/passport/rohan-kulkarni',
-                        style: TextStyle(fontSize: 11, color: AppColors.secondary),
                       ),
                     ],
                   ),
@@ -183,16 +133,16 @@ class _ChallengesPassportScreenState
               ],
             ),
 
-            // Rivalry Leaderboards
-            ListView(
-              padding: const EdgeInsets.all(16),
-              children: const [
-                _LeaderRow(rank: 1, name: 'Arjun Mehta', score: '942 pts', tag: '138.4 kph'),
-                _LeaderRow(rank: 2, name: 'Rohan Kulkarni (You)', score: '896 pts', tag: '135.2 kph', highlight: true),
-                _LeaderRow(rank: 3, name: 'Vikram Singh', score: '874 pts', tag: '133.9 kph'),
-                _LeaderRow(rank: 4, name: 'Kabir Rao', score: '841 pts', tag: '89% eff'),
-                _LeaderRow(rank: 5, name: 'Dev Patel', score: '818 pts', tag: '6/6 Yorker'),
-              ],
+            // Leaderboard (honest offline empty state — no fake players)
+            const Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'No synced club leaderboard yet.\nConnect to an academy server to compare verified sessions.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
+                ),
+              ),
             ),
           ],
         ),
@@ -206,41 +156,4 @@ class _ChallengesPassportScreenState
           Text(label, style: const TextStyle(fontSize: 10, color: AppColors.textMuted)),
         ],
       );
-}
-
-class _LeaderRow extends StatelessWidget {
-  const _LeaderRow({
-    required this.rank,
-    required this.name,
-    required this.score,
-    required this.tag,
-    this.highlight = false,
-  });
-
-  final int rank;
-  final String name;
-  final String score;
-  final String tag;
-  final bool highlight;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: ProCard(
-        borderColor: highlight ? AppColors.primary : null,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        child: Row(
-          children: [
-            Text('#$rank', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: highlight ? AppColors.primary : AppColors.textMuted)),
-            const SizedBox(width: 12),
-            Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13))),
-            StatusPill(label: tag, color: AppColors.secondary),
-            const SizedBox(width: 8),
-            Text(score, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5)),
-          ],
-        ),
-      ),
-    );
-  }
 }

@@ -1,13 +1,10 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../database/app_database.dart';
-import '../database/demo_data.dart';
 import '../dual_ai/coach_ai/gemini_coach_service.dart';
 import '../dual_ai/coach_ai/voice_coach_loop.dart';
 import '../dual_ai/vision_engine/auto_clipper.dart';
 import '../dual_ai/vision_engine/ball_stump_detector.dart';
-import '../dual_ai/vision_engine/high_fps_camera_channel.dart';
-import '../dual_ai/vision_engine/live_frame_pipeline.dart';
 import '../dual_ai/vision_engine/mediapipe_pose_service.dart';
 import '../models/enums.dart';
 import '../models/unified_telemetry.dart';
@@ -15,16 +12,11 @@ import '../services/ble_wearable_service.dart';
 import '../services/multi_angle_sync_service.dart';
 import '../services/secure_key_store.dart';
 
-/// Singleton Drift database provider.
+/// Singleton Drift database provider (opened lazily only when queried).
 final appDatabaseProvider = Provider<AppDatabase>((ref) {
   final db = AppDatabase();
   ref.onDispose(db.close);
   return db;
-});
-
-/// Core service providers.
-final cameraChannelProvider = Provider<HighFpsCameraChannel>((ref) {
-  return HighFpsCameraChannel();
 });
 
 final poseServiceProvider = Provider<MediaPipePoseService>((ref) {
@@ -45,19 +37,8 @@ final autoClipperProvider = Provider<AutoClipperEngine>((ref) {
   return clipper;
 });
 
-final liveFramePipelineProvider = Provider<LiveFramePipeline>((ref) {
-  final pipeline = LiveFramePipeline(
-    cameraChannel: ref.watch(cameraChannelProvider),
-    poseService: ref.watch(poseServiceProvider),
-    ballDetector: ref.watch(ballDetectorProvider),
-    autoClipper: ref.watch(autoClipperProvider),
-  );
-  ref.onDispose(pipeline.dispose);
-  return pipeline;
-});
-
 final bleWearableServiceProvider = Provider<BleWearableService>((ref) {
-  final service = BleWearableService();
+  final service = BleWearableService(); // simulatorEnabled is FALSE by default.
   ref.onDispose(service.dispose);
   return service;
 });
@@ -78,7 +59,8 @@ class GeminiApiKeyNotifier extends Notifier<String?> {
   static const String _buildKey = String.fromEnvironment('GEMINI_API_KEY');
 
   bool _loadedFromStorage = false;
-  bool get isFromSecureStorage => _loadedFromStorage && (state?.isNotEmpty ?? false);
+  bool get isFromSecureStorage =>
+      _loadedFromStorage && (state?.isNotEmpty ?? false);
   bool get isFromBuildDefine => !_loadedFromStorage && _buildKey.isNotEmpty;
 
   @override
@@ -114,7 +96,9 @@ class GeminiApiKeyNotifier extends Notifier<String?> {
   }
 
   Future<void> clearKey() async {
-    await ref.read(secureKeyStoreProvider).clearGeminiApiKey();
+    try {
+      await ref.read(secureKeyStoreProvider).clearGeminiApiKey();
+    } catch (_) {}
     _loadedFromStorage = false;
     state = _buildKey.isEmpty ? null : _buildKey;
   }
@@ -136,25 +120,25 @@ final voiceCoachLoopProvider = Provider<VoiceCoachLoop>((ref) {
   return loop;
 });
 
-/// Editable player settings & preferences state.
+/// Editable player settings & preferences state (clean production defaults, zero fake streaks).
 class AppSettingsState {
   const AppSettingsState({
     this.onboardingCompleted = false,
-    this.playerName = 'Rohan Kulkarni',
+    this.playerName = 'Player',
     this.role = PlayerRole.allRounder,
     this.battingHand = BattingHand.right,
     this.bowlingArm = BowlingArm.right,
     this.bowlingAngle = BowlingAngle.overTheWicket,
     this.bowlingStyle = BowlingStyle.fastMedium,
     this.ballType = BallType.leatherRed,
-    this.bodyMassKg = 74.0,
+    this.bodyMassKg = 72.0,
     this.language = AppLanguage.english,
     this.privacyMode = PrivacyMode.ephemeral,
-    this.subscriptionTier = SubscriptionTier.proSolo,
+    this.subscriptionTier = SubscriptionTier.freeSolo,
     this.voiceCoachEnabled = true,
     this.sessionMode = SessionMode.fullTracking,
     this.feedType = FeedType.liveBowler,
-    this.streakCount = 14,
+    this.streakCount = 0,
   });
 
   final bool onboardingCompleted;
@@ -220,12 +204,14 @@ class AppSettingsNotifier extends Notifier<AppSettingsState> {
   void update(AppSettingsState next) => state = next;
   void setLanguage(AppLanguage lang) => state = state.copyWith(language: lang);
   void setPrivacy(PrivacyMode mode) => state = state.copyWith(privacyMode: mode);
-  void setSessionMode(SessionMode mode) => state = state.copyWith(sessionMode: mode);
+  void setSessionMode(SessionMode mode) =>
+      state = state.copyWith(sessionMode: mode);
   void setFeedType(FeedType feed) => state = state.copyWith(feedType: feed);
   void setBallType(BallType ball) => state = state.copyWith(ballType: ball);
   void toggleVoiceCoach() =>
       state = state.copyWith(voiceCoachEnabled: !state.voiceCoachEnabled);
-  void completeOnboarding() => state = state.copyWith(onboardingCompleted: true);
+  void completeOnboarding() =>
+      state = state.copyWith(onboardingCompleted: true);
   void setTier(SubscriptionTier tier) =>
       state = state.copyWith(subscriptionTier: tier);
 }
@@ -235,21 +221,31 @@ final appSettingsProvider =
   AppSettingsNotifier.new,
 );
 
-/// Active in-memory session telemetry list (hydrated from DemoDataSeeder & live captures).
+/// REAL captured / imported session deliveries ONLY — starts strictly EMPTY.
 class DeliveriesNotifier extends Notifier<List<UnifiedDeliveryTelemetry>> {
   @override
-  List<UnifiedDeliveryTelemetry> build() => DemoDataSeeder.buildSampleDeliveries();
+  List<UnifiedDeliveryTelemetry> build() => const [];
 
   void addDelivery(UnifiedDeliveryTelemetry telemetry) {
     state = [telemetry, ...state];
   }
 
-  void clearAll() {
-    state = const [];
+  void addNoteToDelivery(String deliveryId, String note) {
+    state = state
+        .map(
+          (d) => d.deliveryId == deliveryId
+              ? d.copyWith(notes: [note, ...d.notes])
+              : d,
+        )
+        .toList();
   }
 
-  void resetDemo() {
-    state = DemoDataSeeder.buildSampleDeliveries();
+  void removeDelivery(String deliveryId) {
+    state = state.where((d) => d.deliveryId != deliveryId).toList();
+  }
+
+  void clearAll() {
+    state = const [];
   }
 }
 
@@ -261,7 +257,7 @@ final deliveriesProvider =
 /// Selected delivery ID for Replay, Telestrator, 3D Bat Studio, and AI Coach grounding.
 class SelectedDeliveryIdNotifier extends Notifier<String> {
   @override
-  String build() => 'del-001';
+  String build() => '';
 
   void select(String id) => state = id;
 }
@@ -275,10 +271,11 @@ final selectedDeliveryProvider = Provider<UnifiedDeliveryTelemetry?>((ref) {
   final list = ref.watch(deliveriesProvider);
   if (list.isEmpty) return null;
   final id = ref.watch(selectedDeliveryIdProvider);
+  if (id.isEmpty) return list.first;
   return list.firstWhere((d) => d.deliveryId == id, orElse: () => list.first);
 });
 
-/// AI Coach chat transcript state.
+/// AI Coach chat transcript state — starts strictly EMPTY (no fake welcome analysis).
 class ChatMessage {
   const ChatMessage({
     required this.id,
@@ -297,18 +294,7 @@ class ChatMessage {
 
 class CoachChatNotifier extends Notifier<List<ChatMessage>> {
   @override
-  List<ChatMessage> build() => [
-        ChatMessage(
-          id: 'welcome-0',
-          isUser: false,
-          text:
-              'Welcome back! I have 12 analyzed deliveries loaded (peak 135.2 km/h, '
-              'bat efficiency 88%). Notice a critical lumbar side-bend alert (31.2°) on del-001. '
-              'Ask me anything in English, Hindi, or Hinglish!',
-          timestamp: DateTime.now(),
-          sourceLabel: 'Offline Edge Coach',
-        ),
-      ];
+  List<ChatMessage> build() => const [];
 
   void addMessage(ChatMessage msg) {
     state = [...state, msg];

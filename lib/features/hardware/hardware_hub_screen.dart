@@ -25,9 +25,6 @@ class _HardwareHubScreenState extends ConsumerState<HardwareHubScreen> {
   void initState() {
     super.initState();
     final ble = ref.read(bleWearableServiceProvider);
-    if (ble.simulatorEnabled) {
-      ble.setSimulator(true);
-    }
     _wSub = ble.wristbandPackets.listen((pkt) {
       if (!mounted) return;
       setState(() {
@@ -57,15 +54,23 @@ class _HardwareHubScreenState extends ConsumerState<HardwareHubScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Built-in Mock BLE Simulator Toggle
+          // Explicit Developer-Only Simulator Toggle (OFF by default)
           ProCard(
-            borderColor: AppColors.secondary.withValues(alpha: 0.45),
+            borderColor: ble.simulatorEnabled
+                ? AppColors.accent
+                : AppColors.border,
             child: SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('Built-in BLE Hardware Simulator', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
-              subtitle: const Text('Streams live mock Bat IMU & 200 Hz Wristband packets without physical hardware.', style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary)),
+              title: const Text(
+                'Developer Toggle: BLE Hardware Simulator',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+              ),
+              subtitle: const Text(
+                'OFF by default. Enable only for testing sensor packet parsing without physical BLE hardware.',
+                style: TextStyle(fontSize: 11, color: AppColors.textSecondary),
+              ),
               value: ble.simulatorEnabled,
-              activeThumbColor: AppColors.primary,
+              activeThumbColor: AppColors.accent,
               onChanged: (v) {
                 setState(() => ble.setSimulator(v));
               },

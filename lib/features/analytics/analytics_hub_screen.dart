@@ -1,16 +1,20 @@
 import 'package:fl_chart/fl_chart.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/dual_ai/biomechanics/drill_engine.dart';
+import '../../core/dual_ai/vision_engine/live_frame_pipeline.dart';
 import '../../core/models/enums.dart';
 import '../../core/models/unified_telemetry.dart';
 import '../../core/providers/app_providers.dart';
 import '../../core/services/pdf_report_service.dart';
+import '../../core/services/video_storage_service.dart';
 import '../../core/theme/app_theme.dart';
 import 'widgets/cricket_painters.dart';
 
-/// Screen 7: Complete Session Analytics Hub (5 Tabs + PDF & WhatsApp Export).
+/// Screen 7: Production Session Analytics Hub — shows clean empty state until
+/// real camera captures or gallery imports are recorded.
 class AnalyticsHubScreen extends ConsumerStatefulWidget {
   const AnalyticsHubScreen({super.key});
 
@@ -21,12 +25,65 @@ class AnalyticsHubScreen extends ConsumerStatefulWidget {
 class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
   String _pitchFilter = 'length';
 
+  Future<void> _importFromGallery() async {
+    final savedPath = await VideoStorageService.pickVideoFromGallery();
+    if (savedPath == null) return;
+    final durationMs = await VideoStorageService.readVideoDurationMs(savedPath);
+    final s = ref.read(appSettingsProvider);
+    final entry = RealTelemetryBuilder.fromRealCapture(
+      deliveryId: 'gal-${DateTime.now().millisecondsSinceEpoch % 100000}',
+      sessionId: 'gallery-import',
+      sourceLabel: 'Gallery Import',
+      ballType: s.ballType,
+      feedType: s.feedType,
+      clipPath: savedPath,
+      clipDurationMs: durationMs,
+    );
+    ref.read(deliveriesProvider.notifier).addDelivery(entry);
+    ref.read(selectedDeliveryIdProvider.notifier).select(entry.deliveryId);
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = ref.watch(appSettingsProvider);
     final deliveries = ref.watch(deliveriesProvider);
     final selected = ref.watch(selectedDeliveryProvider);
     final completedDrills = ref.watch(completedDrillsProvider);
+
+    if (deliveries.isEmpty) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Session Analytics Hub')),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.analytics_outlined, size: 52, color: AppColors.textMuted),
+                const SizedBox(height: 12),
+                const Text(
+                  'No recordings yet — Open Camera to start a session',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 18),
+                ElevatedButton.icon(
+                  onPressed: () => context.push('/live'),
+                  icon: const Icon(Icons.videocam),
+                  label: const Text('Open Camera'),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: _importFromGallery,
+                  icon: const Icon(Icons.video_library_outlined),
+                  label: const Text('Analyze Video from Gallery'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return DefaultTabController(
       length: 5,
@@ -63,7 +120,7 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
               Tab(text: '5/4-Axis'),
               Tab(text: 'Injury Guard'),
               Tab(text: 'Drills'),
-              Tab(text: 'DRS & Trends'),
+              Tab(text: 'Recordings'),
             ],
           ),
         ),
@@ -73,7 +130,7 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
             _radarsTab(selected),
             _injuryTab(deliveries),
             _drillsTab(deliveries, s.role.label, completedDrills),
-            _drsTrendsTab(deliveries, selected),
+            _recordingsTab(deliveries),
           ],
         ),
       ),
@@ -84,6 +141,20 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
     List<UnifiedDeliveryTelemetry> deliveries,
     UnifiedDeliveryTelemetry? selected,
   ) {
+    final tracked = deliveries.where((d) => d.hasMeasuredBallSpeed).toList();
+    if (tracked.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text(
+            'No tracked ball flights yet.\nMark a moving ball in Live AI Pose mode to plot real pitch & beehive coordinates.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
+          ),
+        ),
+      );
+    }
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -108,7 +179,7 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
           height: 240,
           child: CustomPaint(
             painter: PitchMapPainter(
-              deliveries: deliveries,
+              deliveries: tracked,
               filterMetric: _pitchFilter,
               selectedId: selected?.deliveryId,
             ),
@@ -121,24 +192,57 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
           height: 210,
           child: CustomPaint(
             painter: BeehivePainter(
-              deliveries: deliveries,
+              deliveries: tracked,
               selectedId: selected?.deliveryId,
             ),
           ),
         ),
         const SizedBox(height: 16),
-        const Text('360° Wagon Wheel & Shot Outcomes', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+        const Text('Speed Trendline (km/h)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
         const SizedBox(height: 8),
         SizedBox(
-          height: 240,
-          child: CustomPaint(painter: WagonWheelPainter(deliveries: deliveries)),
+          height: 180,
+          child: LineChart(
+            LineChartData(
+              gridData: const FlGridData(show: true, drawVerticalLine: false),
+              borderData: FlBorderData(show: false),
+              titlesData: const FlTitlesData(
+                topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+              ),
+              lineBarsData: [
+                LineChartBarData(
+                  isCurved: true,
+                  color: AppColors.secondary,
+                  barWidth: 3,
+                  spots: tracked
+                      .asMap()
+                      .entries
+                      .map((e) => FlSpot(e.key.toDouble() + 1, e.value.ballFlight.speedKph))
+                      .toList(),
+                  dotData: const FlDotData(show: true),
+                ),
+              ],
+            ),
+          ),
         ),
       ],
     );
   }
 
   Widget _radarsTab(UnifiedDeliveryTelemetry? selected) {
-    if (selected == null) return const Center(child: Text('No data'));
+    if (selected == null || !selected.hasMeasuredPose || selected.pose.bat5Axis.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text(
+            'No measured 33-keypoint pose telemetry yet.\nOpen Live AI Pose mode in front of the camera to capture real body angles.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
+          ),
+        ),
+      );
+    }
     final bat = selected.pose.bat5Axis;
     final bowl = selected.pose.bowl4Axis;
 
@@ -149,7 +253,7 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('5-Axis Batting Telemetry (0–100)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              const Text('5-Axis Batting Telemetry (Real ML Kit Pose)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               const SizedBox(height: 12),
               SizedBox(
                 height: 220,
@@ -174,36 +278,38 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
             ],
           ),
         ),
-        const SizedBox(height: 14),
-        ProCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('4-Axis Bowling Telemetry (0–100)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 220,
-                child: RadarChart(
-                  RadarChartData(
-                    radarShape: RadarShape.polygon,
-                    tickCount: 4,
-                    ticksTextStyle: const TextStyle(fontSize: 8, color: AppColors.textMuted),
-                    titleTextStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-                    getTitle: (idx, _) => RadarChartTitle(text: bowl.keys.elementAt(idx)),
-                    dataSets: [
-                      RadarDataSet(
-                        fillColor: AppColors.secondary.withValues(alpha: 0.25),
-                        borderColor: AppColors.secondary,
-                        borderWidth: 2,
-                        dataEntries: bowl.values.map((v) => RadarEntry(value: v)).toList(),
-                      ),
-                    ],
+        if (bowl.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          ProCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('4-Axis Bowling Telemetry (Real ML Kit Pose)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+                const SizedBox(height: 12),
+                SizedBox(
+                  height: 220,
+                  child: RadarChart(
+                    RadarChartData(
+                      radarShape: RadarShape.polygon,
+                      tickCount: 4,
+                      ticksTextStyle: const TextStyle(fontSize: 8, color: AppColors.textMuted),
+                      titleTextStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
+                      getTitle: (idx, _) => RadarChartTitle(text: bowl.keys.elementAt(idx)),
+                      dataSets: [
+                        RadarDataSet(
+                          fillColor: AppColors.secondary.withValues(alpha: 0.25),
+                          borderColor: AppColors.secondary,
+                          borderWidth: 2,
+                          dataEntries: bowl.values.map((v) => RadarEntry(value: v)).toList(),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
+        ],
       ],
     );
   }
@@ -215,7 +321,7 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
       children: [
         if (alerts.isEmpty)
           const ProCard(
-            child: Text('No clinical alerts detected. Spine & front-knee corridors are healthy.'),
+            child: Text('No clinical alerts detected from your real recordings.'),
           )
         else
           ...alerts.map(
@@ -245,10 +351,7 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
                       ],
                     ),
                     const SizedBox(height: 6),
-                    Text(
-                      a.message,
-                      style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
-                    ),
+                    Text(a.message, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
                   ],
                 ),
               ),
@@ -268,46 +371,52 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        const Text('Root-Cause → Consequence → Drill', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
-        const SizedBox(height: 8),
-        ...drills.take(6).map((dr) {
-          final done = completed.contains(dr.drillName);
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: ProCard(
-              borderColor: done ? AppColors.primary : null,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          dr.drillName,
-                          style: TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 13,
-                            decoration: done ? TextDecoration.lineThrough : null,
+        if (drills.isEmpty)
+          const ProCard(
+            child: Text('Record a live pose snapshot to receive personalized Root-Cause drills.'),
+          )
+        else ...[
+          const Text('Root-Cause → Consequence → Drill', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+          const SizedBox(height: 8),
+          ...drills.take(6).map((dr) {
+            final done = completed.contains(dr.drillName);
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: ProCard(
+                borderColor: done ? AppColors.primary : null,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            dr.drillName,
+                            style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                              decoration: done ? TextDecoration.lineThrough : null,
+                            ),
                           ),
                         ),
-                      ),
-                      Checkbox(
-                        value: done,
-                        activeColor: AppColors.primary,
-                        onChanged: (_) => ref.read(completedDrillsProvider.notifier).toggle(dr.drillName),
-                      ),
-                    ],
-                  ),
-                  Text('Cause: ${dr.rootCause}', style: const TextStyle(fontSize: 11.5, color: AppColors.accent)),
-                  const SizedBox(height: 2),
-                  Text('Consequence: ${dr.consequence}', style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary)),
-                  const SizedBox(height: 4),
-                  StatusPill(label: '${dr.sets} sets × ${dr.reps} reps • ${dr.category}', color: AppColors.primary),
-                ],
+                        Checkbox(
+                          value: done,
+                          activeColor: AppColors.primary,
+                          onChanged: (_) => ref.read(completedDrillsProvider.notifier).toggle(dr.drillName),
+                        ),
+                      ],
+                    ),
+                    Text('Cause: ${dr.rootCause}', style: const TextStyle(fontSize: 11.5, color: AppColors.accent)),
+                    const SizedBox(height: 2),
+                    Text('Consequence: ${dr.consequence}', style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary)),
+                    const SizedBox(height: 4),
+                    StatusPill(label: '${dr.sets} sets × ${dr.reps} reps • ${dr.category}', color: AppColors.primary),
+                  ],
+                ),
               ),
-            ),
-          );
-        }),
+            );
+          }),
+        ],
         const SizedBox(height: 12),
         const Text('Role-Specific Warmup & Mobility', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
         const SizedBox(height: 8),
@@ -330,98 +439,49 @@ class _AnalyticsHubScreenState extends ConsumerState<AnalyticsHubScreen> {
     );
   }
 
-  Widget _drsTrendsTab(
-    List<UnifiedDeliveryTelemetry> deliveries,
-    UnifiedDeliveryTelemetry? selected,
-  ) {
-    return ListView(
+  Widget _recordingsTab(List<UnifiedDeliveryTelemetry> deliveries) {
+    return ListView.builder(
       padding: const EdgeInsets.all(16),
-      children: [
-        if (selected != null)
-          ProCard(
-            borderColor: selected.ballFlight.drs.isOut ? AppColors.danger : AppColors.primary,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+      itemCount: deliveries.length,
+      itemBuilder: (_, i) {
+        final d = deliveries[i];
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: ProCard(
+            onTap: () {
+              ref.read(selectedDeliveryIdProvider.notifier).select(d.deliveryId);
+              context.push('/replay');
+            },
+            child: Row(
               children: [
-                const Text('Grassroots DRS Simulator (Selected Ball)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    _drsBox('PITCHING', selected.ballFlight.drs.pitching.label, AppColors.secondary),
-                    const SizedBox(width: 8),
-                    _drsBox('IMPACT', selected.ballFlight.drs.impact.label, AppColors.accent),
-                    const SizedBox(width: 8),
-                    _drsBox(
-                      'WICKETS',
-                      selected.ballFlight.drs.wickets.label,
-                      selected.ballFlight.drs.wickets == DrsWickets.hitting
-                          ? AppColors.danger
-                          : AppColors.primary,
-                    ),
-                  ],
+                Icon(
+                  d.clipPath != null ? Icons.video_file : Icons.accessibility_new,
+                  color: AppColors.primary,
                 ),
-              ],
-            ),
-          ),
-        const SizedBox(height: 16),
-        ProCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Ball Speed Trendline (km/h)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 200,
-                child: LineChart(
-                  LineChartData(
-                    gridData: const FlGridData(show: true, drawVerticalLine: false),
-                    borderData: FlBorderData(show: false),
-                    titlesData: const FlTitlesData(
-                      topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                      rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                    ),
-                    lineBarsData: [
-                      LineChartBarData(
-                        isCurved: true,
-                        color: AppColors.secondary,
-                        barWidth: 3,
-                        spots: deliveries
-                            .asMap()
-                            .entries
-                            .map((e) => FlSpot(e.key.toDouble() + 1, e.value.ballFlight.speedKph))
-                            .toList(),
-                        dotData: const FlDotData(show: true),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('${d.deliveryId} • ${d.sourceLabel}', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                      Text(
+                        [
+                          if (d.clipDurationMs != null) '${(d.clipDurationMs! / 1000).toStringAsFixed(1)}s video',
+                          if (d.hasMeasuredBallSpeed) '${d.ballFlight.speedKph.toStringAsFixed(1)} km/h',
+                          if (d.hasMeasuredPose) 'Knee ${d.pose.frontKneeFlexionDeg.toStringAsFixed(0)}° • Spine ${d.pose.lateralTrunkFlexionDeg.abs().toStringAsFixed(1)}°',
+                          if (!d.hasMeasuredBallSpeed && !d.hasMeasuredPose) 'Tap to play & mark up in Replay',
+                        ].join(' • '),
+                        style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
                       ),
                     ],
                   ),
                 ),
-              ),
-            ],
+                const Icon(Icons.play_arrow, color: AppColors.secondary),
+              ],
+            ),
           ),
-        ),
-      ],
+        );
+      },
     );
   }
-
-  Widget _drsBox(String label, String value, Color color) => Expanded(
-        child: Container(
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: color.withValues(alpha: 0.14),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: color),
-          ),
-          child: Column(
-            children: [
-              Text(label, style: const TextStyle(fontSize: 9, color: AppColors.textSecondary)),
-              const SizedBox(height: 4),
-              Text(
-                value,
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: color),
-              ),
-            ],
-          ),
-        ),
-      );
 }

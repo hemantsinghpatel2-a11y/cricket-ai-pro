@@ -16,7 +16,7 @@ class OnboardingScreen extends ConsumerStatefulWidget {
 }
 
 class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
-  final _nameCtrl = TextEditingController(text: 'Rohan Kulkarni');
+  final _nameCtrl = TextEditingController();
 
   @override
   void dispose() {

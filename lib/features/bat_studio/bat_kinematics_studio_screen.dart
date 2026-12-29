@@ -2,15 +2,17 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/models/unified_telemetry.dart';
 import '../../core/providers/app_providers.dart';
 import '../../core/theme/app_theme.dart';
 
-/// Screen 8: 360° 3D Bat Kinematics Studio (All 11 Exact Live Batting Metrics).
+/// Screen 8: 360° 3D Bat Kinematics Studio (shows clean empty state until a real
+/// BLE Bat-Handle IMU sensor swing packet is captured).
 class BatKinematicsStudioScreen extends ConsumerStatefulWidget {
   const BatKinematicsStudioScreen({super.key});
 
@@ -32,7 +34,6 @@ class _BatKinematicsStudioScreenState
   }
 
   void _tryInitWebView() {
-    // Only instantiate WebView on mobile platforms (Android/iOS) to avoid test crashes.
     if (kIsWeb ||
         (defaultTargetPlatform != TargetPlatform.android &&
             defaultTargetPlatform != TargetPlatform.iOS)) {
@@ -65,10 +66,38 @@ class _BatKinematicsStudioScreenState
   @override
   Widget build(BuildContext context) {
     final d = ref.watch(selectedDeliveryProvider);
-    if (d == null) {
+    if (d == null || !d.hasMeasuredBat) {
       return Scaffold(
-        appBar: AppBar(title: const Text('360° Bat Studio')),
-        body: const Center(child: Text('No batting swing data yet.')),
+        appBar: AppBar(title: const Text('360° 3D Bat Studio')),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.view_in_ar, size: 52, color: AppColors.textMuted),
+                const SizedBox(height: 12),
+                const Text(
+                  'No bat swing telemetry recorded yet',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Pair a BLE bat-handle IMU sensor in Hardware Hub or record a live batting session to view all 11 real swing metrics.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
+                ),
+                const SizedBox(height: 18),
+                ElevatedButton.icon(
+                  onPressed: () => context.push('/hardware'),
+                  icon: const Icon(Icons.bluetooth),
+                  label: const Text('Open Hardware Hub'),
+                ),
+              ],
+            ),
+          ),
+        ),
       );
     }
 
@@ -88,22 +117,10 @@ class _BatKinematicsStudioScreenState
     ];
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('360° 3D Bat Studio'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: StatusPill(
-              label: b.source == 'ble_sensor' ? 'BLE SENSOR' : 'PHONE CV',
-              color: b.source == 'ble_sensor' ? AppColors.primary : AppColors.secondary,
-            ),
-          ),
-        ],
-      ),
+      appBar: AppBar(title: const Text('360° 3D Bat Studio')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // 3D Viewer Container
           Container(
             height: 240,
             decoration: BoxDecoration(
@@ -131,53 +148,6 @@ class _BatKinematicsStudioScreenState
               _webCtrl?.runJavaScript('window.setSwingFrame($v);');
             },
           ),
-          const SizedBox(height: 6),
-
-          // Efficiency Gauge Card
-          ProCard(
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 68,
-                  height: 68,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      CircularProgressIndicator(
-                        value: (b.efficiencyPct / 100.0).clamp(0.0, 1.0),
-                        strokeWidth: 7,
-                        backgroundColor: AppColors.surfaceElevated,
-                        valueColor: const AlwaysStoppedAnimation(AppColors.primary),
-                      ),
-                      Text(
-                        '${b.efficiencyPct.toStringAsFixed(0)}%',
-                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('Timing Efficiency Index', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
-                      const SizedBox(height: 4),
-                      Text(
-                        b.efficiencyPct >= 85
-                            ? 'Peak bat velocity aligns cleanly with ball impact.'
-                            : 'Bat slightly decelerates before contact — delay top-hand whip.',
-                        style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-
-          const Text('All 11 Live Batting Kinematics Metrics', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
           const SizedBox(height: 10),
           GridView.builder(
             shrinkWrap: true,

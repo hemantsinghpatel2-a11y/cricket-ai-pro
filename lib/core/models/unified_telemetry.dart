@@ -347,10 +347,17 @@ class UnifiedDeliveryTelemetry {
     required this.batKinematics,
     required this.alerts,
     required this.prescriptions,
-    this.shotType = 'Cover Drive',
+    this.shotType = 'Unlabeled',
     this.contactQuality = ContactQuality.middled,
-    this.wagonAngleDeg = 42.0,
-    this.wagonDistPct = 0.78,
+    this.wagonAngleDeg = 0.0,
+    this.wagonDistPct = 0.0,
+    this.clipPath,
+    this.clipDurationMs,
+    this.hasMeasuredBallSpeed = false,
+    this.hasMeasuredPose = false,
+    this.hasMeasuredBat = false,
+    this.sourceLabel = 'Live Camera',
+    this.notes = const [],
   });
 
   final String deliveryId;
@@ -365,11 +372,51 @@ class UnifiedDeliveryTelemetry {
   final ContactQuality contactQuality;
   final double wagonAngleDeg;
   final double wagonDistPct;
+  final String? clipPath;
+  final int? clipDurationMs;
+  final bool hasMeasuredBallSpeed;
+  final bool hasMeasuredPose;
+  final bool hasMeasuredBat;
+  final String sourceLabel;
+  final List<String> notes;
+
+  UnifiedDeliveryTelemetry copyWith({
+    String? clipPath,
+    int? clipDurationMs,
+    List<String>? notes,
+  }) =>
+      UnifiedDeliveryTelemetry(
+        deliveryId: deliveryId,
+        sessionId: sessionId,
+        timestamp: timestamp,
+        ballFlight: ballFlight,
+        pose: pose,
+        batKinematics: batKinematics,
+        alerts: alerts,
+        prescriptions: prescriptions,
+        shotType: shotType,
+        contactQuality: contactQuality,
+        wagonAngleDeg: wagonAngleDeg,
+        wagonDistPct: wagonDistPct,
+        clipPath: clipPath ?? this.clipPath,
+        clipDurationMs: clipDurationMs ?? this.clipDurationMs,
+        hasMeasuredBallSpeed: hasMeasuredBallSpeed,
+        hasMeasuredPose: hasMeasuredPose,
+        hasMeasuredBat: hasMeasuredBat,
+        sourceLabel: sourceLabel,
+        notes: notes ?? this.notes,
+      );
 
   Map<String, dynamic> toJson() => {
         'deliveryId': deliveryId,
         'sessionId': sessionId,
         'timestamp': timestamp.toIso8601String(),
+        'sourceLabel': sourceLabel,
+        'clipPath': clipPath,
+        'clipDurationMs': clipDurationMs,
+        'hasMeasuredBallSpeed': hasMeasuredBallSpeed,
+        'hasMeasuredPose': hasMeasuredPose,
+        'hasMeasuredBat': hasMeasuredBat,
         'ballFlight': ballFlight.toJson(),
         'pose': pose.toJson(),
         'batKinematics': batKinematics.toJson(),
@@ -379,6 +426,7 @@ class UnifiedDeliveryTelemetry {
         'contactQuality': contactQuality.name,
         'wagonAngleDeg': wagonAngleDeg,
         'wagonDistPct': wagonDistPct,
+        'notes': notes,
       };
 
   String toPrettyJson() => const JsonEncoder.withIndent('  ').convert(toJson());

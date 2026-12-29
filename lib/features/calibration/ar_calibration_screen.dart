@@ -1,6 +1,9 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../../core/dual_ai/vision_engine/homography_solver.dart';
 import '../../core/l10n/app_strings.dart';
@@ -8,22 +11,134 @@ import '../../core/models/enums.dart';
 import '../../core/providers/app_providers.dart';
 import '../../core/theme/app_theme.dart';
 
-/// Screen 3: Guided AR Camera Calibration & Pre-Flight Checks.
+/// Screen 3: Real AR Camera Calibration using Flutter's official `camera` plugin
+/// with runtime permission flow, lifecycle safety, back/front camera switch,
+/// and draggable 4-corner manual homography fallback.
 class ArCalibrationScreen extends ConsumerStatefulWidget {
   const ArCalibrationScreen({super.key});
 
   @override
-  ConsumerState<ArCalibrationScreen> createState() => _ArCalibrationScreenState();
+  ConsumerState<ArCalibrationScreen> createState() =>
+      _ArCalibrationScreenState();
 }
 
-class _ArCalibrationScreenState extends ConsumerState<ArCalibrationScreen> {
+class _ArCalibrationScreenState extends ConsumerState<ArCalibrationScreen>
+    with WidgetsBindingObserver {
+  CameraController? _controller;
+  List<CameraDescription> _cameras = const [];
+  int _cameraIdx = 0;
   bool _manualMode = false;
+  bool _initializing = false;
+  bool _permissionDenied = false;
+  bool _permanentlyDenied = false;
+  String? _errorText;
+
   final List<Offset> _corners = [
     const Offset(0.22, 0.78),
     const Offset(0.78, 0.78),
     const Offset(0.60, 0.28),
     const Offset(0.40, 0.28),
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _checkPermissionAndInitCamera();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final ctrl = _controller;
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      if (ctrl != null) {
+        _controller = null;
+        ctrl.dispose();
+        if (mounted) setState(() {});
+      }
+    } else if (state == AppLifecycleState.resumed && !_permissionDenied) {
+      _initCamera();
+    }
+  }
+
+  Future<void> _checkPermissionAndInitCamera() async {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
+      if (mounted) {
+        setState(() => _errorText = 'Live camera preview is available on Android and iOS devices.');
+      }
+      return;
+    }
+
+    final status = await Permission.camera.request();
+    if (!mounted) return;
+    if (status.isGranted) {
+      setState(() {
+        _permissionDenied = false;
+        _permanentlyDenied = false;
+        _errorText = null;
+      });
+      await _initCamera();
+    } else {
+      setState(() {
+        _permissionDenied = true;
+        _permanentlyDenied = status.isPermanentlyDenied;
+      });
+    }
+  }
+
+  Future<void> _initCamera() async {
+    if (_initializing) return;
+    _initializing = true;
+    try {
+      if (_cameras.isEmpty) {
+        _cameras = await availableCameras();
+      }
+      if (_cameras.isEmpty) {
+        if (mounted) setState(() => _errorText = 'No camera sensor found on this device.');
+        return;
+      }
+      final prev = _controller;
+      _controller = null;
+      await prev?.dispose();
+
+      final ctrl = CameraController(
+        _cameras[_cameraIdx % _cameras.length],
+        ResolutionPreset.medium,
+        enableAudio: false,
+      );
+      await ctrl.initialize();
+      if (!mounted) {
+        await ctrl.dispose();
+        return;
+      }
+      setState(() {
+        _controller = ctrl;
+        _errorText = null;
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() => _errorText = 'Failed to open camera: $e');
+      }
+    } finally {
+      _initializing = false;
+    }
+  }
+
+  Future<void> _switchCamera() async {
+    if (_cameras.length < 2) return;
+    _cameraIdx = (_cameraIdx + 1) % _cameras.length;
+    await _initCamera();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _controller?.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -36,11 +151,18 @@ class _ArCalibrationScreenState extends ConsumerState<ArCalibrationScreen> {
     final confidence = solver.validateCalibration(
       _corners.map((o) => Point2D(o.dx * 1000, o.dy * 1000)).toList(),
     );
+    final ctrl = _controller;
 
     return Scaffold(
       appBar: AppBar(
         title: Text(t.calibrationTitle),
         actions: [
+          if (_cameras.length > 1)
+            IconButton(
+              tooltip: 'Switch Camera',
+              onPressed: _switchCamera,
+              icon: const Icon(Icons.cameraswitch_outlined),
+            ),
           TextButton.icon(
             onPressed: () => setState(() => _manualMode = !_manualMode),
             icon: Icon(_manualMode ? Icons.auto_fix_high : Icons.touch_app, size: 18),
@@ -51,7 +173,6 @@ class _ArCalibrationScreenState extends ConsumerState<ArCalibrationScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Mode Selector
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
@@ -61,7 +182,8 @@ class _ArCalibrationScreenState extends ConsumerState<ArCalibrationScreen> {
                         child: ChoiceChip(
                           label: Text(m.label),
                           selected: s.sessionMode == m,
-                          onSelected: (_) => ref.read(appSettingsProvider.notifier).setSessionMode(m),
+                          onSelected: (_) =>
+                              ref.read(appSettingsProvider.notifier).setSessionMode(m),
                         ),
                       ))
                   .toList(),
@@ -69,116 +191,49 @@ class _ArCalibrationScreenState extends ConsumerState<ArCalibrationScreen> {
           ),
           const SizedBox(height: 12),
 
-          // Simulated Camera Viewfinder + AR Stump Alignment Overlay
+          // REAL CameraPreview + AR Stump Alignment Overlay
           Container(
-            height: 290,
+            height: 360,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(18),
-              gradient: const LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [Color(0xFF0E1D1B), Color(0xFF0B1410)],
-              ),
+              color: Colors.black,
               border: Border.all(color: AppColors.primary.withValues(alpha: 0.45)),
             ),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final w = constraints.maxWidth;
-                final h = constraints.maxHeight;
-                return Stack(
-                  children: [
-                    CustomPaint(
-                      size: Size(w, h),
-                      painter: _CalibrationGuidePainter(
-                        mode: s.sessionMode,
-                        corners: _corners,
-                      ),
-                    ),
-                    if (_manualMode)
-                      ...List.generate(_corners.length, (i) {
-                        final px = _corners[i].dx * w;
-                        final py = _corners[i].dy * h;
-                        return Positioned(
-                          left: px - 14,
-                          top: py - 14,
-                          child: GestureDetector(
-                            onPanUpdate: (d) {
-                              setState(() {
-                                _corners[i] = Offset(
-                                  (_corners[i].dx + d.delta.dx / w).clamp(0.08, 0.92),
-                                  (_corners[i].dy + d.delta.dy / h).clamp(0.12, 0.90),
-                                );
-                              });
-                            },
-                            child: Container(
-                              width: 28,
-                              height: 28,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: AppColors.accent.withValues(alpha: 0.85),
-                                border: Border.all(color: Colors.white, width: 2),
-                              ),
-                              alignment: Alignment.center,
-                              child: Text(
-                                '${i + 1}',
-                                style: const TextStyle(color: Colors.black, fontWeight: FontWeight.w800, fontSize: 11),
-                              ),
-                            ),
-                          ),
-                        );
-                      }),
-                    Positioned(
-                      top: 10,
-                      left: 10,
-                      child: StatusPill(
-                        label: 'Homography ${(confidence * 100).toStringAsFixed(0)}%',
-                        color: confidence > 0.7 ? AppColors.primary : AppColors.accent,
-                      ),
-                    ),
-                    Positioned(
-                      bottom: 10,
-                      left: 12,
-                      right: 12,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: Colors.black54,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          _manualMode
-                              ? 'Drag corners 1–4 onto pitch edges for manual perspective lock.'
-                              : s.sessionMode.guidance,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                        ),
-                      ),
-                    ),
-                  ],
-                );
-              },
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(18),
+              child: _buildCameraBody(ctrl, s.sessionMode, confidence),
             ),
           ),
           const SizedBox(height: 14),
 
-          // Pre-Flight Hardware Checklist
           ProCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Pre-Flight Readiness Checks', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
-                const SizedBox(height: 10),
-                _checkRow('FPS Hardware Lock', '1080p @ 120 FPS (1/2000s shutter)', true),
-                _checkRow('Ambient Outdoor Light', 'Lux 14,200 — crisp ball contrast', true),
-                _checkRow('Tripod Stability (IMU)', '0.02° drift • Locked', true),
-                _checkRow('Free Storage & Thermal', '18.4 GB free • 34.2°C nominal', true),
-                _checkRow('Battery Headroom', '84% • ~2.5 hr net session', true),
+                const Text('Real Hardware Status', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+                const SizedBox(height: 8),
+                _statusRow(
+                  'Camera Permission',
+                  _permissionDenied ? 'Denied — tap Grant above' : 'Granted',
+                  !_permissionDenied,
+                ),
+                _statusRow(
+                  'Active Camera Sensor',
+                  ctrl != null && ctrl.value.isInitialized
+                      ? '${ctrl.description.lensDirection.name.toUpperCase()} • ${ctrl.description.sensorOrientation}°'
+                      : 'Initializing...',
+                  ctrl != null && ctrl.value.isInitialized,
+                ),
+                _statusRow(
+                  'Homography Alignment',
+                  '${(confidence * 100).toStringAsFixed(0)}% geometry score',
+                  confidence >= 0.65,
+                ),
               ],
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
 
-          // Feed & Ball Preset Selector
           ProCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -192,7 +247,21 @@ class _ArCalibrationScreenState extends ConsumerState<ArCalibrationScreen> {
                       .map((f) => ChoiceChip(
                             label: Text(f.label),
                             selected: s.feedType == f,
-                            onSelected: (_) => ref.read(appSettingsProvider.notifier).setFeedType(f),
+                            onSelected: (_) =>
+                                ref.read(appSettingsProvider.notifier).setFeedType(f),
+                          ))
+                      .toList(),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: BallType.values
+                      .map((b) => ChoiceChip(
+                            label: Text(b.label, style: const TextStyle(fontSize: 11)),
+                            selected: s.ballType == b,
+                            onSelected: (_) =>
+                                ref.read(appSettingsProvider.notifier).setBallType(b),
                           ))
                       .toList(),
                 ),
@@ -202,31 +271,147 @@ class _ArCalibrationScreenState extends ConsumerState<ArCalibrationScreen> {
           const SizedBox(height: 18),
 
           ElevatedButton.icon(
-            onPressed: () => context.push('/live'),
-            icon: const Icon(Icons.fiber_manual_record),
-            label: Text('${t.startSession} (120 FPS)'),
+            onPressed: _permissionDenied ? _checkPermissionAndInitCamera : () => context.push('/live'),
+            icon: const Icon(Icons.videocam),
+            label: Text(_permissionDenied ? 'Grant Camera Permission' : 'Open Live AI & Video Recorder'),
           ),
         ],
       ),
     );
   }
 
-  Widget _checkRow(String title, String subtitle, bool ok) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 5),
-        child: Row(
+  Widget _buildCameraBody(CameraController? ctrl, SessionMode mode, double confidence) {
+    if (_permissionDenied) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.no_photography_outlined, color: AppColors.danger, size: 40),
+              const SizedBox(height: 10),
+              const Text(
+                'Camera permission is required to align the pitch and run live AI tracking.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 14),
+              ElevatedButton.icon(
+                onPressed: _permanentlyDenied ? openAppSettings : _checkPermissionAndInitCamera,
+                icon: Icon(_permanentlyDenied ? Icons.settings : Icons.camera_alt),
+                label: Text(_permanentlyDenied ? 'Open App Settings' : 'Grant Camera Permission'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (_errorText != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Text(_errorText!, textAlign: TextAlign.center, style: const TextStyle(color: AppColors.textSecondary)),
+        ),
+      );
+    }
+    if (ctrl == null || !ctrl.value.isInitialized) {
+      return const Center(child: CircularProgressIndicator(color: AppColors.primary));
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.maxWidth;
+        final h = constraints.maxHeight;
+        return Stack(
+          fit: StackFit.expand,
           children: [
-            Icon(ok ? Icons.check_circle : Icons.error_outline,
-                color: ok ? AppColors.primary : AppColors.accent, size: 18),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5)),
-                  Text(subtitle, style: const TextStyle(fontSize: 11, color: AppColors.textSecondary)),
-                ],
+            FittedBox(
+              fit: BoxFit.cover,
+              child: SizedBox(
+                width: ctrl.value.previewSize?.height ?? w,
+                height: ctrl.value.previewSize?.width ?? h,
+                child: CameraPreview(ctrl),
               ),
             ),
+            CustomPaint(
+              size: Size(w, h),
+              painter: _CalibrationGuidePainter(mode: mode, corners: _corners),
+            ),
+            if (_manualMode)
+              ...List.generate(_corners.length, (i) {
+                final px = _corners[i].dx * w;
+                final py = _corners[i].dy * h;
+                return Positioned(
+                  left: px - 15,
+                  top: py - 15,
+                  child: GestureDetector(
+                    onPanUpdate: (d) {
+                      setState(() {
+                        _corners[i] = Offset(
+                          (_corners[i].dx + d.delta.dx / w).clamp(0.06, 0.94),
+                          (_corners[i].dy + d.delta.dy / h).clamp(0.10, 0.92),
+                        );
+                      });
+                    },
+                    child: Container(
+                      width: 30,
+                      height: 30,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: AppColors.accent,
+                        border: Border.all(color: Colors.white, width: 2),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        '${i + 1}',
+                        style: const TextStyle(color: Colors.black, fontWeight: FontWeight.w800, fontSize: 12),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            Positioned(
+              top: 10,
+              left: 10,
+              child: StatusPill(
+                label: 'Homography ${(confidence * 100).toStringAsFixed(0)}%',
+                color: confidence >= 0.65 ? AppColors.primary : AppColors.accent,
+              ),
+            ),
+            Positioned(
+              bottom: 10,
+              left: 12,
+              right: 12,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _manualMode
+                      ? 'Drag corners 1–4 onto pitch edges.'
+                      : mode.guidance,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _statusRow(String label, String value, bool ok) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          children: [
+            Icon(ok ? Icons.check_circle : Icons.info_outline,
+                color: ok ? AppColors.primary : AppColors.accent, size: 17),
+            const SizedBox(width: 8),
+            Expanded(child: Text(label, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600))),
+            Text(value, style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary)),
           ],
         ),
       );
@@ -258,29 +443,21 @@ class _CalibrationGuidePainter extends CustomPainter {
         ..strokeWidth = 2,
     );
 
-    // Target stump alignment boxes
     final boxPaint = Paint()
       ..color = AppColors.secondary
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2;
 
     if (mode == SessionMode.sideOnSpineLoad) {
-      // Horizontal run-up & vertical spine plumb guide
       canvas.drawLine(
         Offset(w * 0.5, 20),
         Offset(w * 0.5, h - 20),
         Paint()..color = AppColors.accent..strokeWidth = 2,
       );
-      canvas.drawLine(
-        Offset(20, h * 0.72),
-        Offset(w - 20, h * 0.72),
-        boxPaint,
-      );
+      canvas.drawLine(Offset(20, h * 0.72), Offset(w - 20, h * 0.72), boxPaint);
     } else {
-      // Striker 3 stumps box
       canvas.drawRect(Rect.fromCenter(center: Offset(w * 0.5, h * 0.30), width: 34, height: 42), boxPaint);
       if (mode == SessionMode.fullTracking || mode == SessionMode.matchDrs) {
-        // Non-striker 3 stumps box
         canvas.drawRect(Rect.fromCenter(center: Offset(w * 0.5, h * 0.74), width: 70, height: 64), boxPaint);
       }
     }

@@ -136,7 +136,7 @@ class _AcademySettingsScreenState extends ConsumerState<AcademySettingsScreen> {
           ),
           const SizedBox(height: 14),
 
-          // Pooled Academy Credit Tank
+          // Local Storage Summary (no fake academy numbers)
           ProCard(
             borderColor: AppColors.primary.withValues(alpha: 0.45),
             child: Column(
@@ -145,20 +145,20 @@ class _AcademySettingsScreenState extends ConsumerState<AcademySettingsScreen> {
                 const Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('Apex Pace & Batting Academy', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
-                    StatusPill(label: 'GROWTH', color: AppColors.primary),
+                    Text('Local Device Storage', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                    StatusPill(label: 'OFFLINE-FIRST', color: AppColors.primary),
                   ],
                 ),
                 const SizedBox(height: 8),
-                const Text('Pooled AI Clip Credit Tank: 6,580 / 10,000 remaining', style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
-                const SizedBox(height: 6),
-                const LinearProgressIndicator(
-                  value: 0.658,
-                  backgroundColor: AppColors.surfaceElevated,
-                  valueColor: AlwaysStoppedAnimation(AppColors.primary),
+                Text(
+                  'Recorded / Imported Clips: ${ref.watch(deliveriesProvider).length}',
+                  style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                 ),
-                const SizedBox(height: 8),
-                const Text('Active Roster: 22 / 30 members • Bulk PDF Export Ready', style: TextStyle(fontSize: 11, color: AppColors.textMuted)),
+                const SizedBox(height: 4),
+                const Text(
+                  'Academy cloud credit sync activates once connected to an academy backend.',
+                  style: TextStyle(fontSize: 11, color: AppColors.textMuted),
+                ),
               ],
             ),
           ),
